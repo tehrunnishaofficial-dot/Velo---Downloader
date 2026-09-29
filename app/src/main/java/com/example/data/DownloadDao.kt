@@ -1,6 +1,11 @@
 package com.example.data
 
-import androidx.room.*
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -21,7 +26,14 @@ interface DownloadDao {
     suspend fun updateDownload(download: DownloadEntity)
 
     @Query("UPDATE downloads SET downloadedSize = :downloadedSize, totalSize = :totalSize, progress = :progress, status = :status, speedText = :speedText WHERE id = :id")
-    suspend fun updateProgress(id: Int, downloadedSize: Long, totalSize: Long, progress: Int, status: String, speedText: String)
+    suspend fun updateProgress(
+        id: Int,
+        downloadedSize: Long,
+        totalSize: Long,
+        progress: Int,
+        status: String,
+        speedText: String
+    )
 
     @Query("UPDATE downloads SET status = :status WHERE id = :id")
     suspend fun updateStatus(id: Int, status: String)

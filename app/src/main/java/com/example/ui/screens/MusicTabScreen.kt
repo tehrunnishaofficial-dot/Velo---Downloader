@@ -1,18 +1,17 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -28,21 +27,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
 import com.example.viewmodel.DownloadViewModel
-import java.io.File
 
 data class LocalSong(
     val id: Long,
     val title: String,
     val artist: String,
-    val duration: String,
-    val filePath: String
+    val uri: Uri,
+    val duration: Long,
+    val size: Long
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -52,71 +53,47 @@ fun MusicTabScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val allDownloads by viewModel.allDownloads.collectAsState()
-    var hasPermission by remember { mutableStateOf(false) }
-    var localSongsList by remember { mutableStateOf<List<LocalSong>>(emptyList()) }
-    var selectedPlayingSong by remember { mutableStateOf<LocalSong?>(null) }
+    val musicFeed by viewModel.musicFeed.collectAsState()
+    var localSongs by remember { mutableStateOf<List<LocalSong>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
-    var isRefreshing by remember { mutableStateOf(false) }
-
-    val targetPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        Manifest.permission.READ_MEDIA_AUDIO
-    } else {
-        Manifest.permission.READ_EXTERNAL_STORAGE
-    }
-
-    fun loadRealSongs() {
-        val mediaStoreSongs = queryLocalMediaStoreSongs(context)
-        val downloadedAudioSongs = allDownloads
-            .filter { (it.mediaType == "Audio" || it.mimeType.startsWith("audio/")) && it.status == "COMPLETED" }
-            .map { dl ->
-                LocalSong(
-                    id = dl.id.toLong() + 100000L,
-                    title = dl.title,
-                    artist = "Velo Download",
-                    duration = dl.duration,
-                    filePath = dl.filePath
-                )
+    var selectedSongForPlayback by remember { mutableStateOf<LocalSong?>(null) }
+    var hasPermission by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
             }
-        // Merge without duplicate file paths
-        val existingPaths = mediaStoreSongs.map { it.filePath }.toSet()
-        val uniqueDownloaded = downloadedAudioSongs.filter { it.filePath !in existingPaths && File(it.filePath).exists() }
-        localSongsList = mediaStoreSongs + uniqueDownloaded
+        )
     }
 
-    val launcher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        hasPermission = isGranted
-        if (isGranted) {
-            loadRealSongs()
-        } else {
-            Toast.makeText(context, "Storage permission is required to list your device songs", Toast.LENGTH_SHORT).show()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasPermission = granted
+        if (granted) {
+            localSongs = queryLocalMediaStoreSongs(context)
         }
     }
 
-    LaunchedEffect(Unit) {
-        val status = ContextCompat.checkSelfPermission(context, targetPermission)
-        if (status == PackageManager.PERMISSION_GRANTED) {
-            hasPermission = true
-            loadRealSongs()
-        }
-    }
-
-    // Refresh when downloads change
-    LaunchedEffect(allDownloads) {
+    LaunchedEffect(hasPermission) {
         if (hasPermission) {
-            loadRealSongs()
+            localSongs = queryLocalMediaStoreSongs(context)
         }
     }
 
-    val filteredSongs = remember(localSongsList, searchQuery) {
-        if (searchQuery.isEmpty()) {
-            localSongsList
-        } else {
-            localSongsList.filter {
-                it.title.contains(searchQuery, ignoreCase = true) ||
-                it.artist.contains(searchQuery, ignoreCase = true)
+    val filteredFeed = remember(musicFeed, searchQuery) {
+        if (searchQuery.isEmpty()) musicFeed else {
+            musicFeed.filter {
+                it.title.contains(searchQuery, ignoreCase = true) || it.channel.contains(searchQuery, ignoreCase = true)
+            }
+        }
+    }
+
+    val filteredLocalSongs = remember(localSongs, searchQuery) {
+        if (searchQuery.isEmpty()) localSongs else {
+            localSongs.filter {
+                it.title.contains(searchQuery, ignoreCase = true) || it.artist.contains(searchQuery, ignoreCase = true)
             }
         }
     }
@@ -126,180 +103,198 @@ fun MusicTabScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // App Header
+        // Top Search Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(
-                    text = "Music Library",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Real-time audio sync from device storage and downloads",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray
-                )
-            }
-
-            IconButton(
-                onClick = {
-                    if (hasPermission) {
-                        isRefreshing = true
-                        loadRealSongs()
-                        Toast.makeText(context, "Refreshed music library", Toast.LENGTH_SHORT).show()
-                        isRefreshing = false
-                    } else {
-                        launcher.launch(targetPermission)
+            TextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .testTag("music_search_field"),
+                placeholder = { Text("Search songs, artists, audio...") },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.primary)
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear", tint = Color.Gray)
+                        }
                     }
-                }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Refresh,
-                    contentDescription = "Refresh",
-                    tint = MaterialTheme.colorScheme.primary
+                },
+                singleLine = true,
+                colors = TextFieldDefaults.colors(
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent
                 )
-            }
+            )
         }
 
-        if (!hasPermission) {
-            // Permission Granting Panel
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                    modifier = Modifier.padding(24.dp)
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            // Featured Online Music Section
+            item {
+                Text(
+                    text = "Trending Music Streams",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+
+            items(filteredFeed) { item ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { viewModel.selectFeedItemForDownload(item) },
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                    shape = RoundedCornerShape(16.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.MusicVideo,
-                        contentDescription = "Music Sync",
-                        modifier = Modifier.size(72.dp),
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.LightGray)
+                        ) {
+                            AsyncImage(
+                                model = item.thumbnailUrl,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${item.channel} • ${item.duration}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        IconButton(onClick = { viewModel.selectFeedItemForDownload(item) }) {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "Download Audio",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Local Audio on Device
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 16.dp, bottom = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "Sync Device Audio Library",
+                        text = "Device Music Library",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Text(
-                        text = "Grant storage permission so Velo can index your device's audio tracks and synced songs.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.Gray,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                    )
-                    Button(
-                        onClick = { launcher.launch(targetPermission) },
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Grant Sync Permission", fontWeight = FontWeight.Bold)
+
+                    if (!hasPermission) {
+                        TextButton(onClick = {
+                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                Manifest.permission.READ_MEDIA_AUDIO
+                            } else {
+                                Manifest.permission.READ_EXTERNAL_STORAGE
+                            }
+                            permissionLauncher.launch(perm)
+                        }) {
+                            Text("Grant Access")
+                        }
                     }
                 }
             }
-        } else {
-            // Search Input Field
-            if (localSongsList.isNotEmpty()) {
-                TextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(16.dp)),
-                    placeholder = { Text("Search songs or artists...") },
-                    leadingIcon = {
-                        Icon(Icons.Default.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.primary)
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Clear, contentDescription = "Clear", tint = Color.Gray)
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    colors = TextFieldDefaults.colors(
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent
-                    )
-                )
-            }
 
-            if (filteredSongs.isEmpty()) {
-                // Completely clean Real-time Empty state without any fake songs
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                        modifier = Modifier.padding(32.dp)
+            if (!hasPermission) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.MusicOff,
-                            contentDescription = "No Music",
-                            modifier = Modifier.size(68.dp),
-                            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
-                        )
-                        Text(
-                            text = "No audio files found on device",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "Audio tracks you download from YouTube or your phone storage will automatically appear here and in your phone's default Music app.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.width(280.dp)
-                        )
-                        Button(
-                            onClick = {
-                                loadRealSongs()
-                                Toast.makeText(context, "Scanned storage for audio", Toast.LENGTH_SHORT).show()
-                            },
-                            shape = RoundedCornerShape(12.dp)
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Scan Storage")
+                            Text(
+                                text = "Permission Required",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Allow storage access to view and play audio files saved on your phone.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
                         }
+                    }
+                }
+            } else if (filteredLocalSongs.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No audio tracks found on device",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.Gray
+                        )
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    items(filteredSongs, key = { it.id }) { song ->
-                        LocalSongRow(
-                            song = song,
-                            onPlayClick = { selectedPlayingSong = song }
-                        )
+                items(filteredLocalSongs) { song ->
+                    LocalSongRow(song = song) {
+                        selectedSongForPlayback = song
                     }
                 }
             }
         }
     }
 
-    selectedPlayingSong?.let { song ->
+    // Playback dialog for local song
+    selectedSongForPlayback?.let { song ->
         LocalSongPlaybackDialog(
             song = song,
-            onDismiss = { selectedPlayingSong = null }
+            onDismiss = { selectedSongForPlayback = null }
         )
     }
 }
@@ -307,34 +302,34 @@ fun MusicTabScreen(
 @Composable
 fun LocalSongRow(
     song: LocalSong,
-    onPlayClick: () -> Unit
+    onClick: () -> Unit
 ) {
     Surface(
-        onClick = onPlayClick,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp)),
-        color = MaterialTheme.colorScheme.surface
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() },
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+        shape = RoundedCornerShape(12.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                    .size(44.dp)
+                    .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.Audiotrack,
+                    imageVector = Icons.Default.MusicNote,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp)
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(22.dp)
                 )
             }
 
@@ -343,27 +338,22 @@ fun LocalSongRow(
                     text = song.title,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${song.artist} • ${song.duration}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    text = song.artist,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            IconButton(onClick = onPlayClick) {
-                Icon(
-                    imageVector = Icons.Default.PlayCircleFilled,
-                    contentDescription = "Play",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp)
-                )
-            }
+            Icon(
+                imageVector = Icons.Default.PlayCircleFilled,
+                contentDescription = "Play",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
         }
     }
 }
@@ -375,51 +365,23 @@ fun LocalSongPlaybackDialog(
 ) {
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
-    var currentPosition by remember { mutableStateOf(0) }
-    var totalDuration by remember { mutableStateOf(1) }
-
     val mediaPlayer = remember { MediaPlayer() }
 
-    DisposableEffect(song.id) {
+    DisposableEffect(song.uri) {
         try {
-            val file = File(song.filePath)
-            if (file.exists()) {
-                mediaPlayer.reset()
-                mediaPlayer.setDataSource(context, Uri.fromFile(file))
-                mediaPlayer.prepare()
-                totalDuration = if (mediaPlayer.duration > 0) mediaPlayer.duration else 1
-                mediaPlayer.start()
-                isPlaying = true
-            } else {
-                Toast.makeText(context, "Audio file is not present on storage", Toast.LENGTH_SHORT).show()
-            }
+            mediaPlayer.setDataSource(context, song.uri)
+            mediaPlayer.prepare()
+            mediaPlayer.start()
+            isPlaying = true
         } catch (e: Exception) {
-            e.printStackTrace()
-            Toast.makeText(context, "Unable to play audio", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Cannot play audio", Toast.LENGTH_SHORT).show()
         }
 
         onDispose {
             try {
-                if (mediaPlayer.isPlaying) {
-                    mediaPlayer.stop()
-                }
+                if (mediaPlayer.isPlaying) mediaPlayer.stop()
                 mediaPlayer.release()
-            } catch (e: Exception) {
-                // Ignored
-            }
-        }
-    }
-
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            try {
-                if (mediaPlayer.isPlaying) {
-                    currentPosition = mediaPlayer.currentPosition
-                }
-            } catch (e: Exception) {
-                // Ignored
-            }
-            kotlinx.coroutines.delay(500)
+            } catch (e: Exception) {}
         }
     }
 
@@ -428,7 +390,6 @@ fun LocalSongPlaybackDialog(
         title = {
             Text(
                 text = song.title,
-                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -440,96 +401,30 @@ fun LocalSongPlaybackDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                Box(
-                    modifier = Modifier.size(120.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Canvas(modifier = Modifier.size(110.dp)) {
-                        val radius = size.width / 2f
-                        drawCircle(color = Color(0xFF263238), radius = radius)
-                        for (i in 1..4) {
-                            drawCircle(
-                                color = Color.White.copy(alpha = 0.15f),
-                                radius = radius * (1f - (i * 0.15f)),
-                                style = Stroke(width = 1.dp.toPx())
-                            )
+                Text(text = "Artist: ${song.artist}", style = MaterialTheme.typography.bodyMedium)
+
+                IconButton(
+                    onClick = {
+                        if (mediaPlayer.isPlaying) {
+                            mediaPlayer.pause()
+                            isPlaying = false
+                        } else {
+                            mediaPlayer.start()
+                            isPlaying = true
                         }
-                        drawCircle(color = Color(0xFF0084FF), radius = radius * 0.35f)
-                    }
-                }
-
-                Text(
-                    text = song.artist,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Gray,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    val ratio = currentPosition.toFloat() / totalDuration.toFloat()
-                    LinearProgressIndicator(
-                        progress = { ratio.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp)),
-                        color = MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.size(64.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled,
+                        contentDescription = "Play/Pause",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.fillMaxSize()
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        val curSec = (currentPosition / 1000) % 60
-                        val curMin = (currentPosition / 1000) / 60
-                        val totSec = (totalDuration / 1000) % 60
-                        val totMin = (totalDuration / 1000) / 60
-                        Text(
-                            text = String.format("%02d:%02d", curMin, curSec),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Text(
-                            text = String.format("%02d:%02d", totMin, totSec),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
                 }
             }
         },
         confirmButton = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = {
-                        try {
-                            if (mediaPlayer.isPlaying) {
-                                mediaPlayer.pause()
-                                isPlaying = false
-                            } else {
-                                mediaPlayer.start()
-                                isPlaying = true
-                            }
-                        } catch (e: Exception) {
-                            isPlaying = !isPlaying
-                        }
-                    },
-                    modifier = Modifier
-                        .size(54.dp)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape)
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "Play/Pause",
-                        tint = Color.White,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-            }
-        },
-        dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("Close")
             }
@@ -538,41 +433,38 @@ fun LocalSongPlaybackDialog(
 }
 
 fun queryLocalMediaStoreSongs(context: Context): List<LocalSong> {
-    val list = mutableListOf<LocalSong>()
-    val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-    val projection = arrayOf(
-        MediaStore.Audio.Media._ID,
-        MediaStore.Audio.Media.TITLE,
-        MediaStore.Audio.Media.ARTIST,
-        MediaStore.Audio.Media.DURATION,
-        MediaStore.Audio.Media.DATA
-    )
-    val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
-
+    val songs = mutableListOf<LocalSong>()
     try {
-        context.contentResolver.query(uri, projection, selection, null, null)?.use { cursor ->
+        val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE
+        )
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+
+        context.contentResolver.query(uri, projection, selection, null, "${MediaStore.Audio.Media.TITLE} ASC")?.use { cursor ->
             val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
             val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-            val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
-                val title = cursor.getString(titleCol) ?: "Unknown Song"
+                val title = cursor.getString(titleCol) ?: "Unknown Track"
                 val artist = cursor.getString(artistCol) ?: "Unknown Artist"
-                val durationMs = cursor.getLong(durationCol)
-                val filePath = cursor.getString(dataCol) ?: ""
+                val duration = cursor.getLong(durCol)
+                val size = cursor.getLong(sizeCol)
+                val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id)
 
-                val sec = (durationMs / 1000) % 60
-                val min = (durationMs / 1000) / 60
-                val durStr = String.format("%02d:%02d", min, sec)
-
-                list.add(LocalSong(id, title, artist, durStr, filePath))
+                songs.add(LocalSong(id, title, artist, contentUri, duration, size))
             }
         }
     } catch (e: Exception) {
         e.printStackTrace()
     }
-    return list
+    return songs
 }
