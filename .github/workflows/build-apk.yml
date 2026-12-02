@@ -18,11 +18,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Temurin Java 17
+      - name: Set up Temurin Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Verify Java environment
         run: |
@@ -44,8 +44,8 @@ jobs:
             exit 1
           fi
           echo "Detected Java major version: $MAJOR_VER"
-          if [ "$MAJOR_VER" -lt 17 ]; then
-            echo "::error::Java 17 or newer is required, but detected version is $MAJOR_VER."
+          if [ "$MAJOR_VER" -lt 21 ]; then
+            echo "::error::Java 21 or newer is required, but detected version is $MAJOR_VER."
             exit 1
           fi
 
