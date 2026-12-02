@@ -1,0 +1,261 @@
+package com.example.util
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+
+object MediaMuxerHelper {
+
+    /**
+     * Combines a video-only MP4 file and an audio-only M4A file into a single playable MP4
+     * using Android's native MediaExtractor and MediaMuxer.
+     */
+    fun muxVideoAndAudio(videoFile: File, audioFile: File, outputFile: File): Boolean {
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+
+        return try {
+            videoExtractor = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
+            audioExtractor = MediaExtractor().apply { setDataSource(audioFile.absolutePath) }
+
+            val videoTrackIndex = findTrackIndex(videoExtractor, "video/")
+            val audioTrackIndex = findTrackIndex(audioExtractor, "audio/")
+
+            if (videoTrackIndex < 0 || audioTrackIndex < 0) {
+                return false
+            }
+
+            videoExtractor.selectTrack(videoTrackIndex)
+            audioExtractor.selectTrack(audioTrackIndex)
+
+            val videoFormat = videoExtractor.getTrackFormat(videoTrackIndex)
+            val audioFormat = audioExtractor.getTrackFormat(audioTrackIndex)
+
+            outputFile.parentFile?.mkdirs()
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            val muxerVideoTrack = muxer.addTrack(videoFormat)
+            val muxerAudioTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val bufferSize = 1024 * 1024 // 1 MB buffer
+            val buffer = ByteBuffer.allocate(bufferSize)
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            copyTrackSamples(videoExtractor, muxer, muxerVideoTrack, buffer, bufferInfo)
+            copyTrackSamples(audioExtractor, muxer, muxerAudioTrack, buffer, bufferInfo)
+
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        } finally {
+            try { muxer?.stop() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            try { videoExtractor?.release() } catch (_: Exception) {}
+            try { audioExtractor?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun findTrackIndex(extractor: MediaExtractor, mimePrefix: String): Int {
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith(mimePrefix)) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun copyTrackSamples(
+        extractor: MediaExtractor,
+        muxer: MediaMuxer,
+        muxerTrackIndex: Int,
+        buffer: ByteBuffer,
+        bufferInfo: MediaCodec.BufferInfo
+    ) {
+        while (true) {
+            buffer.clear()
+            val sampleSize = extractor.readSampleData(buffer, 0)
+            if (sampleSize < 0) break
+
+            bufferInfo.offset = 0
+            bufferInfo.size = sampleSize
+            bufferInfo.presentationTimeUs = extractor.sampleTime
+            bufferInfo.flags = extractor.sampleFlags
+
+            muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
+            extractor.advance()
+        }
+    }
+
+    /**
+     * Saves the completed file directly into the public Android Gallery (Movies/VeloDownloader)
+     * or Music library (Music/VeloDownloader) via MediaStore on API 29+, or public storage + MediaScanner on older APIs.
+     *
+     * Returns Pair(publicUriString, publicPathOrOriginalPath)
+     */
+    fun saveToPublicGalleryOrMusic(
+        context: Context,
+        sourceFile: File,
+        displayTitle: String,
+        ext: String,
+        mimeType: String,
+        isVideo: Boolean
+    ): Pair<String, String> {
+        val cleanTitle = displayTitle
+            .replace("[^a-zA-Z0-9._\\- ]".toRegex(), "_")
+            .trim()
+            .take(64)
+            .ifEmpty { "Velo_${System.currentTimeMillis()}" }
+        val cleanExt = ext.lowercase().removePrefix(".").ifEmpty { if (isVideo) "mp4" else "mp3" }
+        val fileName = "${cleanTitle}_${System.currentTimeMillis() % 100000}.$cleanExt"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolver = context.contentResolver
+                val collection = if (isVideo) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+
+                val relativeFolder = if (isVideo) {
+                    "${Environment.DIRECTORY_MOVIES}/VeloDownloader"
+                } else {
+                    "${Environment.DIRECTORY_MUSIC}/VeloDownloader"
+                }
+
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativeFolder)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val insertedUri = resolver.insert(collection, values)
+                if (insertedUri != null) {
+                    resolver.openOutputStream(insertedUri)?.use { outStream ->
+                        FileInputStream(sourceFile).use { inStream ->
+                            inStream.copyTo(outStream, bufferSize = 32 * 1024)
+                        }
+                    }
+
+                    val completedValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(insertedUri, completedValues, null, null)
+
+                    // Delete internal temp file since MediaStore now holds the public Gallery/Music copy
+                    try {
+                        sourceFile.delete()
+                    } catch (_: Exception) {}
+
+                    return Pair(insertedUri.toString(), sourceFile.absolutePath)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        } else {
+            try {
+                val baseDir = Environment.getExternalStoragePublicDirectory(
+                    if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_MUSIC
+                )
+                val targetDir = File(baseDir, "VeloDownloader")
+                if (!targetDir.exists()) targetDir.mkdirs()
+
+                val destFile = File(targetDir, fileName)
+                FileInputStream(sourceFile).use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                }
+
+                try {
+                    sourceFile.delete()
+                } catch (_: Exception) {}
+
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(destFile.absolutePath),
+                    arrayOf(mimeType),
+                    null
+                )
+
+                val fileUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    destFile
+                )
+                return Pair(fileUri.toString(), destFile.absolutePath)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+
+        // Fallback to local app file URI if public MediaStore fails
+        val fallbackUri = try {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                sourceFile
+            ).toString()
+        } catch (_: Exception) {
+            Uri.fromFile(sourceFile).toString()
+        }
+        return Pair(fallbackUri, sourceFile.absolutePath)
+    }
+
+    fun formatByteSize(bytes: Long): String {
+        if (bytes <= 0L) return "Unknown size"
+        val kb = bytes / 1024.0
+        val mb = kb / 1024.0
+        val gb = mb / 1024.0
+        return when {
+            gb >= 1.0 -> String.format("%.2f GB", gb)
+            mb >= 1.0 -> String.format("%.1f MB", mb)
+            kb >= 1.0 -> String.format("%.0f KB", kb)
+            else -> "$bytes B"
+        }
+    }
+
+    fun openInExternalPlayerOrGallery(context: Context, galleryUri: String, filePath: String, mimeType: String): Boolean {
+        return try {
+            val uri = when {
+                galleryUri.startsWith("content://") -> Uri.parse(galleryUri)
+                filePath.isNotEmpty() && File(filePath).exists() -> {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+                }
+                galleryUri.isNotEmpty() -> Uri.parse(galleryUri)
+                else -> return false
+            }
+
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(intent, "Open with"))
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        }
+    }
+}

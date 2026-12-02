@@ -1,20 +1,37 @@
 package com.example.service
 
-import android.app.*
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
-import com.example.R
+import androidx.core.app.ServiceCompat
+import com.example.MainActivity
 import com.example.data.DownloadEntity
 import com.example.data.DownloadRepository
-import kotlinx.coroutines.*
+import com.example.network.VideoStreamExtractor
+import com.example.util.MediaMuxerHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -22,8 +39,24 @@ class DownloadService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeJobs = ConcurrentHashMap<Int, Job>()
+    private val activeCalls = ConcurrentHashMap<Int, Call>()
+    private val pausedIds = ConcurrentHashMap.newKeySet<Int>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
+
     private lateinit var repository: DownloadRepository
     private lateinit var notificationManager: NotificationManager
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private val okHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     companion object {
         const val CHANNEL_ID = "velo_download_channel"
@@ -31,8 +64,13 @@ class DownloadService : Service() {
         const val NOTIFICATION_ID_BASE = 1000
 
         const val ACTION_START_DOWNLOAD = "com.example.action.START_DOWNLOAD"
+        const val ACTION_PAUSE_DOWNLOAD = "com.example.action.PAUSE_DOWNLOAD"
+        const val ACTION_RESUME_DOWNLOAD = "com.example.action.RESUME_DOWNLOAD"
         const val ACTION_CANCEL_DOWNLOAD = "com.example.action.CANCEL_DOWNLOAD"
         const val EXTRA_DOWNLOAD_ID = "com.example.extra.DOWNLOAD_ID"
+
+        private const val DOWNLOAD_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 
     override fun onCreate() {
@@ -48,9 +86,12 @@ class DownloadService : Service() {
             val downloadId = intent.getIntExtra(EXTRA_DOWNLOAD_ID, -1)
             if (downloadId != -1) {
                 when (action) {
-                    ACTION_START_DOWNLOAD -> {
+                    ACTION_START_DOWNLOAD, ACTION_RESUME_DOWNLOAD -> {
                         startForegroundForService()
                         startDownloadTask(downloadId)
+                    }
+                    ACTION_PAUSE_DOWNLOAD -> {
+                        pauseDownloadTask(downloadId)
                     }
                     ACTION_CANCEL_DOWNLOAD -> {
                         cancelDownloadTask(downloadId)
@@ -62,30 +103,129 @@ class DownloadService : Service() {
     }
 
     private fun startForegroundForService() {
-        // Start foreground with an initial notification
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Velo Downloader")
-            .setContentText("Initializing downloads...")
+            .setContentText("Downloading media in background...")
             .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentIntent(openAppIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
-        startForeground(NOTIFICATION_ID_BASE, notification)
+
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID_BASE, notification, serviceType)
+    }
+
+    private fun acquireWakeLockIfNeeded() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VeloDownloader::DownloadWakeLock")
+                    .apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(30 * 60 * 1000L) // 30 minutes max safety timeout
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLockIfIdle() {
+        try {
+            if (activeJobs.isEmpty() && wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getWorkingDir(): File {
+        return File(filesDir, "active_downloads").apply {
+            if (!exists()) mkdirs()
+        }
     }
 
     private fun startDownloadTask(downloadId: Int) {
+        pausedIds.remove(downloadId)
+        cancelledIds.remove(downloadId)
         if (activeJobs.containsKey(downloadId)) return
 
+        acquireWakeLockIfNeeded()
+
         val job = serviceScope.launch {
-            val download = repository.getDownloadByIdOneShot(downloadId) ?: return@launch
+            val download = repository.getDownloadByIdOneShot(downloadId)
+            if (download == null) {
+                activeJobs.remove(downloadId)
+                checkStopSelf()
+                return@launch
+            }
+
             try {
+                if (download.downloadUrl.isBlank() ||
+                    (!download.downloadUrl.startsWith("http://") && !download.downloadUrl.startsWith("https://"))
+                ) {
+                    throw IOException("Invalid stream URL")
+                }
+
                 repository.updateStatus(downloadId, "DOWNLOADING")
-                executeDownload(download)
+                showProgressNotification(
+                    downloadId = downloadId,
+                    title = download.title,
+                    progress = download.progress.coerceIn(0, 99),
+                    speed = if (download.downloadedSize > 0) "Resuming..." else "Connecting..."
+                )
+
+                executeRealDownload(download)
+            } catch (_: CancellationException) {
+                if (pausedIds.contains(downloadId)) {
+                    val latest = repository.getDownloadByIdOneShot(downloadId)
+                    repository.updateStatus(downloadId, "PAUSED")
+                    showPausedNotification(
+                        downloadId = downloadId,
+                        title = latest?.title ?: download.title,
+                        progress = latest?.progress ?: download.progress
+                    )
+                } else if (cancelledIds.contains(downloadId)) {
+                    cleanupTempParts(downloadId, download.filePath)
+                    repository.updateStatus(downloadId, "CANCELLED")
+                    notificationManager.cancel(NOTIFICATION_ID_BASE + downloadId)
+                }
             } catch (e: Exception) {
-                e.printStackTrace()
-                repository.updateStatus(downloadId, "FAILED")
-                showFailedNotification(downloadId, download.title, e.message ?: "Unknown error")
+                when {
+                    pausedIds.contains(downloadId) -> {
+                        val latest = repository.getDownloadByIdOneShot(downloadId)
+                        repository.updateStatus(downloadId, "PAUSED")
+                        showPausedNotification(
+                            downloadId = downloadId,
+                            title = latest?.title ?: download.title,
+                            progress = latest?.progress ?: download.progress
+                        )
+                    }
+                    cancelledIds.contains(downloadId) -> {
+                        cleanupTempParts(downloadId, download.filePath)
+                        repository.updateStatus(downloadId, "CANCELLED")
+                        notificationManager.cancel(NOTIFICATION_ID_BASE + downloadId)
+                    }
+                    else -> {
+                        e.printStackTrace()
+                        val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "Download connection failed"
+                        repository.markFailed(downloadId, errMsg)
+                        showFailedNotification(downloadId, download.title, errMsg)
+                    }
+                }
             } finally {
+                activeCalls.remove(downloadId)
                 activeJobs.remove(downloadId)
                 checkStopSelf()
             }
@@ -93,201 +233,397 @@ class DownloadService : Service() {
         activeJobs[downloadId] = job
     }
 
-    private fun cancelDownloadTask(downloadId: Int) {
-        val job = activeJobs[downloadId]
-        if (job != null) {
-            job.cancel()
-            activeJobs.remove(downloadId)
-        }
+    private fun pauseDownloadTask(downloadId: Int) {
+        pausedIds.add(downloadId)
+        activeCalls.remove(downloadId)?.cancel()
+        activeJobs.remove(downloadId)?.cancel()
+
         serviceScope.launch {
-            repository.updateStatus(downloadId, "FAILED")
-            // Delete incomplete file
-            val download = repository.getDownloadByIdOneShot(downloadId)
-            if (download != null) {
-                val file = File(download.filePath)
-                if (file.exists()) {
-                    file.delete()
-                }
+            val latest = repository.getDownloadByIdOneShot(downloadId)
+            repository.updateStatus(downloadId, "PAUSED")
+            if (latest != null) {
+                showPausedNotification(downloadId, latest.title, latest.progress)
             }
+            checkStopSelf()
+        }
+    }
+
+    private fun cancelDownloadTask(downloadId: Int) {
+        cancelledIds.add(downloadId)
+        pausedIds.remove(downloadId)
+        activeCalls.remove(downloadId)?.cancel()
+        activeJobs.remove(downloadId)?.cancel()
+
+        serviceScope.launch {
+            val latest = repository.getDownloadByIdOneShot(downloadId)
+            cleanupTempParts(downloadId, latest?.filePath ?: "")
+            repository.updateStatus(downloadId, "CANCELLED")
             notificationManager.cancel(NOTIFICATION_ID_BASE + downloadId)
             checkStopSelf()
         }
     }
 
-    private suspend fun executeDownload(download: DownloadEntity) {
-        val client = OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .build()
+    private suspend fun executeRealDownload(download: DownloadEntity) {
+        val workDir = getWorkingDir()
+        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
+            .lowercase()
+            .ifBlank { if (isVideo) "mp4" else "m4a" }
 
-        val destinationFile = File(download.filePath)
-        // Ensure parent directory exists
-        destinationFile.parentFile?.mkdirs()
+        val finalReadyFile: File
 
-        val isAudio = download.mediaType == "Audio" || download.mimeType.startsWith("audio/")
-        val reliableFallbackUrl = if (isAudio) {
-            "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-        } else {
-            "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
-        }
+        if (download.audioStreamUrl.isNotBlank()) {
+            // Adaptive HD stream: download video stream + audio stream separately with resume support, then mux!
+            val videoPart = File(workDir, "video_${download.id}.part")
+            val audioPart = File(workDir, "audio_${download.id}.part")
+            val mergedFile = File(workDir, "merged_${download.id}.mp4")
 
-        val primaryUrl = if (download.downloadUrl.startsWith("http://") || download.downloadUrl.startsWith("https://")) {
-            download.downloadUrl
-        } else {
-            reliableFallbackUrl
-        }
+            val audioProbe = VideoStreamExtractor.probeMediaUrl(download.audioStreamUrl)
+            val audioEstimatedTotal = (audioProbe?.contentLength ?: 0L).coerceAtLeast(0L)
+            val knownCombinedTotal = download.totalSize.coerceAtLeast(0L)
 
-        val urlsToTry = if (primaryUrl != reliableFallbackUrl) {
-            listOf(primaryUrl, reliableFallbackUrl)
-        } else {
-            listOf(reliableFallbackUrl)
-        }
+            val videoWritten = streamWithRangeResume(
+                download = download,
+                url = download.downloadUrl,
+                partFile = videoPart,
+                baseDownloadedOffset = 0L,
+                overrideKnownTotal = knownCombinedTotal
+            )
 
-        var downloadSuccess = false
-        var lastError: Exception? = null
+            ensureNotPausedOrCancelled(download.id)
 
-        for (targetUrl in urlsToTry) {
-            try {
-                val request = Request.Builder()
-                    .url(targetUrl)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36")
-                    .header("Accept", "*/*")
-                    .build()
+            val audioWritten = streamWithRangeResume(
+                download = download,
+                url = download.audioStreamUrl,
+                partFile = audioPart,
+                baseDownloadedOffset = videoWritten,
+                overrideKnownTotal = if (knownCombinedTotal > 0) knownCombinedTotal else (videoWritten + audioEstimatedTotal)
+            )
 
-                val call = client.newCall(request)
-                val response = call.execute()
+            ensureNotPausedOrCancelled(download.id)
 
-                if (response.isSuccessful) {
-                    val body = response.body
-                    if (body != null) {
-                        streamToFileWithProgress(download, body, destinationFile)
-                        downloadSuccess = true
-                        response.close()
-                        break
-                    }
-                }
-                response.close()
-            } catch (e: Exception) {
-                lastError = e
+            val combinedBytes = videoWritten + audioWritten
+            repository.updateProgress(
+                id = download.id,
+                downloadedSize = combinedBytes,
+                totalSize = combinedBytes,
+                progress = 96,
+                status = "MERGING",
+                speedText = "Muxing audio..."
+            )
+            showProgressNotification(download.id, download.title, 96, "Combining video & audio...")
+
+            val muxSuccess = MediaMuxerHelper.muxVideoAndAudio(videoPart, audioPart, mergedFile)
+            if (!muxSuccess || !mergedFile.exists() || mergedFile.length() <= 0L) {
+                throw IOException("Failed to merge video and audio tracks")
             }
+
+            try { videoPart.delete() } catch (_: Exception) {}
+            try { audioPart.delete() } catch (_: Exception) {}
+            finalReadyFile = mergedFile
+        } else {
+            val singlePart = File(workDir, "media_${download.id}.part")
+            streamWithRangeResume(
+                download = download,
+                url = download.downloadUrl,
+                partFile = singlePart,
+                baseDownloadedOffset = 0L,
+                overrideKnownTotal = download.totalSize.coerceAtLeast(0L)
+            )
+
+            ensureNotPausedOrCancelled(download.id)
+
+            val tempRenamed = File(workDir, "ready_${download.id}.$ext")
+            if (tempRenamed.exists()) tempRenamed.delete()
+            if (!singlePart.renameTo(tempRenamed)) {
+                singlePart.copyTo(tempRenamed, overwrite = true)
+                singlePart.delete()
+            }
+            finalReadyFile = tempRenamed
         }
 
-        if (!downloadSuccess) {
-            throw lastError ?: Exception("Could not download stream from available sources")
+        ensureNotPausedOrCancelled(download.id)
+
+        val finalSize = finalReadyFile.length()
+        val (galleryUri, savedPath) = MediaMuxerHelper.saveToPublicGalleryOrMusic(
+            context = applicationContext,
+            sourceFile = finalReadyFile,
+            displayTitle = download.title,
+            ext = ext,
+            mimeType = download.mimeType,
+            isVideo = isVideo
+        )
+
+        repository.markCompleted(
+            id = download.id,
+            finalSize = finalSize,
+            galleryUri = galleryUri,
+            filePath = savedPath
+        )
+
+        showCompletedNotification(download.id, download.title, !isVideo)
+    }
+
+    private suspend fun streamWithRangeResume(
+        download: DownloadEntity,
+        url: String,
+        partFile: File,
+        baseDownloadedOffset: Long,
+        overrideKnownTotal: Long,
+        allowFreshRetryOn416: Boolean = true
+    ): Long {
+        ensureNotPausedOrCancelled(download.id)
+
+        val existingBytes = if (partFile.exists()) partFile.length() else 0L
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", DOWNLOAD_USER_AGENT)
+            .header("Accept", "*/*")
+
+        if (existingBytes > 0L) {
+            reqBuilder.header("Range", "bytes=$existingBytes-")
+        }
+
+        val call = okHttpClient.newCall(reqBuilder.build())
+        activeCalls[download.id] = call
+
+        val response = call.execute()
+        response.use { resp ->
+            if (resp.code == 416 && existingBytes > 0L) {
+                val contentRange = resp.header("Content-Range") // e.g., bytes */123456
+                val rangeTotal = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
+                if (rangeTotal > 0L && existingBytes >= rangeTotal) {
+                    return existingBytes
+                }
+                if (allowFreshRetryOn416) {
+                    partFile.delete()
+                    return streamWithRangeResume(
+                        download = download,
+                        url = url,
+                        partFile = partFile,
+                        baseDownloadedOffset = baseDownloadedOffset,
+                        overrideKnownTotal = overrideKnownTotal,
+                        allowFreshRetryOn416 = false
+                    )
+                }
+            }
+
+            if (!resp.isSuccessful && resp.code != 206) {
+                throw IOException("HTTP ${resp.code}: ${resp.message.ifBlank { "Stream unavailable" }}")
+            }
+
+            val body = resp.body ?: throw IOException("Empty response body")
+            val isPartial = resp.code == 206
+            val acceptRanges = isPartial ||
+                resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+            repository.updateSupportsResume(download.id, acceptRanges)
+
+            val startingOffset: Long
+            val partTotalBytes: Long
+            if (isPartial) {
+                startingOffset = existingBytes
+                val rangeHeader = resp.header("Content-Range")
+                val totalFromHeader = rangeHeader?.substringAfterLast("/")?.toLongOrNull() ?: -1L
+                partTotalBytes = when {
+                    totalFromHeader > 0L -> totalFromHeader
+                    body.contentLength() > 0L -> existingBytes + body.contentLength()
+                    else -> -1L
+                }
+            } else {
+                startingOffset = 0L
+                partTotalBytes = body.contentLength()
+            }
+
+            val effectiveCombinedTotal = when {
+                overrideKnownTotal > 0L -> overrideKnownTotal
+                partTotalBytes > 0L -> baseDownloadedOffset + partTotalBytes
+                else -> -1L
+            }
+
+            var currentPartBytes = startingOffset
+            var lastUpdateMillis = System.currentTimeMillis()
+            var bytesInPeriod = 0L
+            var speedText = ""
+
+            body.byteStream().use { input ->
+                FileOutputStream(partFile, isPartial).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        ensureNotPausedOrCancelled(download.id)
+
+                        val read = input.read(buffer)
+                        if (read == -1) break
+
+                        output.write(buffer, 0, read)
+                        currentPartBytes += read
+                        bytesInPeriod += read
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastUpdateMillis >= 500L) {
+                            val elapsedSec = (now - lastUpdateMillis) / 1000.0
+                            if (elapsedSec > 0) {
+                                speedText = formatSpeed((bytesInPeriod / elapsedSec).toLong())
+                            }
+                            bytesInPeriod = 0L
+                            lastUpdateMillis = now
+
+                            val totalDownloadedSoFar = baseDownloadedOffset + currentPartBytes
+                            val progressPct = if (effectiveCombinedTotal > 0L) {
+                                val maxPct = if (download.audioStreamUrl.isNotBlank()) 95 else 99
+                                ((totalDownloadedSoFar * maxPct) / effectiveCombinedTotal).toInt().coerceIn(0, maxPct)
+                            } else {
+                                0
+                            }
+
+                            repository.updateProgress(
+                                id = download.id,
+                                downloadedSize = totalDownloadedSoFar,
+                                totalSize = effectiveCombinedTotal.coerceAtLeast(totalDownloadedSoFar),
+                                progress = progressPct,
+                                status = "DOWNLOADING",
+                                speedText = speedText
+                            )
+
+                            showProgressNotification(
+                                downloadId = download.id,
+                                title = download.title,
+                                progress = progressPct,
+                                speed = speedText
+                            )
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            val finalDownloaded = baseDownloadedOffset + currentPartBytes
+            val progressPct = if (download.audioStreamUrl.isNotBlank()) 95 else 99
+            repository.updateProgress(
+                id = download.id,
+                downloadedSize = finalDownloaded,
+                totalSize = effectiveCombinedTotal.coerceAtLeast(finalDownloaded),
+                progress = progressPct,
+                status = "DOWNLOADING",
+                speedText = speedText
+            )
+
+            return currentPartBytes
         }
     }
 
-    private suspend fun streamToFileWithProgress(
-        download: DownloadEntity,
-        body: okhttp3.ResponseBody,
-        destinationFile: File
-    ) {
-        val totalBytes = if (body.contentLength() > 0) body.contentLength() else 8_388_608L // 8MB default
-        val inputStream: InputStream = body.byteStream()
-        val outputStream = FileOutputStream(destinationFile)
+    private fun ensureNotPausedOrCancelled(downloadId: Int) {
+        if (pausedIds.contains(downloadId) || cancelledIds.contains(downloadId)) {
+            throw CancellationException("Download state changed")
+        }
+    }
 
-        val buffer = ByteArray(8192)
-        var bytesRead: Int
-        var downloadedBytes = 0L
-        var lastUpdateMillis = System.currentTimeMillis()
-        var bytesInLastPeriod = 0L
-        var speedText = "1.5 MB/s"
-
-        inputStream.use { input ->
-            outputStream.use { output ->
-                while (input.read(buffer).also { bytesRead = it } != -1) {
-                    currentCoroutineContext().ensureActive()
-
-                    output.write(buffer, 0, bytesRead)
-                    downloadedBytes += bytesRead
-                    bytesInLastPeriod += bytesRead
-
-                    val now = System.currentTimeMillis()
-                    // Update speed & database progress every 600ms
-                    if (now - lastUpdateMillis >= 600) {
-                        val durationSeconds = (now - lastUpdateMillis) / 1000.0
-                        if (durationSeconds > 0) {
-                            val speedBytesPerSec = (bytesInLastPeriod / durationSeconds).toLong()
-                            speedText = formatSpeed(speedBytesPerSec)
-                        }
-                        bytesInLastPeriod = 0L
-                        lastUpdateMillis = now
-
-                        val progress = ((downloadedBytes * 100) / totalBytes).toInt().coerceIn(1, 99)
-
-                        repository.updateProgress(
-                            id = download.id,
-                            downloadedSize = downloadedBytes,
-                            totalSize = totalBytes,
-                            progress = progress,
-                            status = "DOWNLOADING",
-                            speedText = speedText
-                        )
-
-                        showProgressNotification(download.id, download.title, progress, speedText)
-                    }
-                }
+    private fun cleanupTempParts(downloadId: Int, filePath: String) {
+        val workDir = getWorkingDir()
+        listOf(
+            File(workDir, "media_$downloadId.part"),
+            File(workDir, "video_$downloadId.part"),
+            File(workDir, "audio_$downloadId.part"),
+            File(workDir, "merged_$downloadId.mp4")
+        ).forEach { file ->
+            try {
+                if (file.exists()) file.delete()
+            } catch (_: Exception) {
             }
         }
-
-        // Scan file so it immediately shows up in device Gallery (for Video) and Music App (for Audio)
-        try {
-            android.media.MediaScannerConnection.scanFile(
-                applicationContext,
-                arrayOf(destinationFile.absolutePath),
-                arrayOf(download.mimeType)
-            ) { _, _ -> }
-
-            val scanIntent = Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE).apply {
-                data = android.net.Uri.fromFile(destinationFile)
+        if (filePath.isNotBlank()) {
+            try {
+                val f = File(filePath)
+                if (f.exists()) f.delete()
+            } catch (_: Exception) {
             }
-            sendBroadcast(scanIntent)
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
-
-        // Completed successfully!
-        repository.updateProgress(
-            id = download.id,
-            downloadedSize = downloadedBytes,
-            totalSize = downloadedBytes,
-            progress = 100,
-            status = "COMPLETED",
-            speedText = ""
-        )
-        val isAudio = download.mediaType == "Audio" || download.mimeType.startsWith("audio/")
-        showCompletedNotification(download.id, download.title, isAudio)
     }
 
     private fun formatSpeed(bytesPerSec: Long): String {
         return when {
             bytesPerSec >= 1024 * 1024 -> String.format("%.1f MB/s", bytesPerSec / (1024.0 * 1024.0))
-            bytesPerSec >= 1024 -> String.format("%.1f KB/s", bytesPerSec / 1024.0)
+            bytesPerSec >= 1024 -> String.format("%.0f KB/s", bytesPerSec / 1024.0)
             else -> "$bytesPerSec B/s"
         }
     }
 
     private fun showProgressNotification(downloadId: Int, title: String, progress: Int, speed: String) {
+        val pauseIntent = Intent(this, DownloadService::class.java).apply {
+            action = ACTION_PAUSE_DOWNLOAD
+            putExtra(EXTRA_DOWNLOAD_ID, downloadId)
+        }
+        val pausePendingIntent = PendingIntent.getService(
+            this,
+            downloadId * 10 + 1,
+            pauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val cancelIntent = Intent(this, DownloadService::class.java).apply {
             action = ACTION_CANCEL_DOWNLOAD
             putExtra(EXTRA_DOWNLOAD_ID, downloadId)
         }
         val cancelPendingIntent = PendingIntent.getService(
             this,
-            downloadId,
+            downloadId * 10 + 2,
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val text = if (progress > 0) {
+            if (speed.isNotBlank()) "$progress% • $speed" else "$progress%"
+        } else {
+            speed.ifBlank { "Downloading..." }
+        }
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setProgress(100, progress.coerceIn(0, 100), progress <= 0)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(android.R.drawable.ic_media_pause, "Pause", pausePendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPendingIntent)
+            .build()
+
+        notificationManager.notify(NOTIFICATION_ID_BASE + downloadId, notification)
+    }
+
+    private fun showPausedNotification(downloadId: Int, title: String, progress: Int) {
+        val resumeIntent = Intent(this, DownloadService::class.java).apply {
+            action = ACTION_RESUME_DOWNLOAD
+            putExtra(EXTRA_DOWNLOAD_ID, downloadId)
+        }
+        val resumePendingIntent = PendingIntent.getService(
+            this,
+            downloadId * 10 + 3,
+            resumeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val cancelIntent = Intent(this, DownloadService::class.java).apply {
+            action = ACTION_CANCEL_DOWNLOAD
+            putExtra(EXTRA_DOWNLOAD_ID, downloadId)
+        }
+        val cancelPendingIntent = PendingIntent.getService(
+            this,
+            downloadId * 10 + 4,
             cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("Downloading... $progress% | $speed")
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setProgress(100, progress, false)
-            .setOngoing(true)
+            .setContentText("Paused at $progress% • Tap Resume to continue")
+            .setSmallIcon(android.R.drawable.ic_media_pause)
+            .setProgress(100, progress.coerceIn(0, 100), false)
+            .setOngoing(false)
+            .setAutoCancel(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(android.R.drawable.ic_media_play, "Resume", resumePendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPendingIntent)
             .build()
 
@@ -295,14 +631,22 @@ class DownloadService : Service() {
     }
 
     private fun showCompletedNotification(downloadId: Int, title: String, isAudio: Boolean) {
-        val target = if (isAudio) "Saved to Music library" else "Saved to phone Gallery"
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            downloadId,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val target = if (isAudio) "Saved to Music library" else "Saved directly to Gallery"
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("Download complete - $target")
+            .setContentText("Download complete • $target")
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
+            .setContentIntent(openAppIntent)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
 
@@ -310,14 +654,26 @@ class DownloadService : Service() {
     }
 
     private fun showFailedNotification(downloadId: Int, title: String, error: String) {
+        val retryIntent = Intent(this, DownloadService::class.java).apply {
+            action = ACTION_START_DOWNLOAD
+            putExtra(EXTRA_DOWNLOAD_ID, downloadId)
+        }
+        val retryPendingIntent = PendingIntent.getService(
+            this,
+            downloadId * 10 + 5,
+            retryIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Failed: $title")
-            .setContentText("Error: $error")
+            .setContentTitle("Download failed: $title")
+            .setContentText(error)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setProgress(0, 0, false)
             .setOngoing(false)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .addAction(android.R.drawable.ic_popup_sync, "Retry", retryPendingIntent)
             .build()
 
         notificationManager.notify(NOTIFICATION_ID_BASE + downloadId, notification)
@@ -325,6 +681,7 @@ class DownloadService : Service() {
 
     private fun checkStopSelf() {
         if (activeJobs.isEmpty()) {
+            releaseWakeLockIfIdle()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -337,7 +694,7 @@ class DownloadService : Service() {
                 CHANNEL_NAME,
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Shows progress for downloading media files"
+                description = "Shows progress and controls for background media downloads"
             }
             notificationManager.createNotificationChannel(channel)
         }
@@ -345,10 +702,9 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        releaseWakeLockIfIdle()
         serviceScope.cancel()
     }
 
-    override fun onBind(intent: Intent?): IBinder? {
-        return null
-    }
+    override fun onBind(intent: Intent?): IBinder? = null
 }

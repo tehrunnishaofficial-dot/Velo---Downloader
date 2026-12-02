@@ -25,7 +25,7 @@ interface DownloadDao {
     @Update
     suspend fun updateDownload(download: DownloadEntity)
 
-    @Query("UPDATE downloads SET downloadedSize = :downloadedSize, totalSize = :totalSize, progress = :progress, status = :status, speedText = :speedText WHERE id = :id")
+    @Query("UPDATE downloads SET downloadedSize = :downloadedSize, totalSize = :totalSize, progress = :progress, status = :status, speedText = :speedText, errorMessage = '' WHERE id = :id")
     suspend fun updateProgress(
         id: Int,
         downloadedSize: Long,
@@ -35,8 +35,17 @@ interface DownloadDao {
         speedText: String
     )
 
-    @Query("UPDATE downloads SET status = :status WHERE id = :id")
+    @Query("UPDATE downloads SET status = :status, speedText = '' WHERE id = :id")
     suspend fun updateStatus(id: Int, status: String)
+
+    @Query("UPDATE downloads SET status = 'FAILED', speedText = '', errorMessage = :errorMessage WHERE id = :id")
+    suspend fun markFailed(id: Int, errorMessage: String)
+
+    @Query("UPDATE downloads SET downloadedSize = :finalSize, totalSize = :finalSize, progress = 100, status = 'COMPLETED', speedText = '', errorMessage = '', galleryUri = :galleryUri, filePath = :filePath WHERE id = :id")
+    suspend fun markCompleted(id: Int, finalSize: Long, galleryUri: String, filePath: String)
+
+    @Query("UPDATE downloads SET supportsResume = :supportsResume WHERE id = :id")
+    suspend fun updateSupportsResume(id: Int, supportsResume: Boolean)
 
     @Delete
     suspend fun deleteDownload(download: DownloadEntity)

@@ -1,7 +1,13 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.*
-import androidx.compose.animation.core.*
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -19,10 +25,12 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.ui.components.FormatSelectionBottomSheet
+import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
 import kotlinx.coroutines.delay
 
@@ -44,10 +52,23 @@ fun MainScreen(
     viewModel: DownloadViewModel,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var selectedTab by remember { mutableStateOf<AppTab>(AppTab.Home) }
     val isBottomSheetVisible by viewModel.isBottomSheetVisible.collectAsState()
     val sharedUrl by viewModel.sharedUrl.collectAsState()
+    val allDownloads by viewModel.allDownloads.collectAsState()
     var showSplash by remember { mutableStateOf(true) }
+    var permissionRequestedOnLaunch by remember { mutableStateOf(false) }
+
+    val activeDownloadCount = remember(allDownloads) {
+        allDownloads.count { it.status in listOf("QUEUED", "DOWNLOADING", "PAUSED", "MERGING") }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        // Permissions handled cleanly in PermissionHelper checks across screens
+    }
 
     // If an external intent is received, bypass splash immediately
     LaunchedEffect(sharedUrl, isBottomSheetVisible) {
@@ -56,10 +77,21 @@ fun MainScreen(
         }
     }
 
-    // Splash timeout of 2.0 seconds for normal cold start
+    // Splash timeout of 1.5 seconds for cold start
     LaunchedEffect(Unit) {
-        delay(2000)
+        delay(1500)
         showSplash = false
+    }
+
+    // Request storage & notification runtime permissions right after splash dismisses
+    LaunchedEffect(showSplash) {
+        if (!showSplash && !permissionRequestedOnLaunch) {
+            permissionRequestedOnLaunch = true
+            val status = PermissionHelper.getPermissionStatus(context)
+            if (!status.allGranted && status.missingPermissions.isNotEmpty()) {
+                permissionLauncher.launch(status.missingPermissions.toTypedArray())
+            }
+        }
     }
 
     if (showSplash) {
@@ -67,6 +99,7 @@ fun MainScreen(
     } else {
         Scaffold(
             modifier = modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
                 NavigationBar(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -85,17 +118,30 @@ fun MainScreen(
                             selected = isSelected,
                             onClick = { selectedTab = tab },
                             icon = {
-                                Icon(
-                                    imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
-                                    contentDescription = tab.title,
-                                    tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                if (tab == AppTab.MyFiles && activeDownloadCount > 0) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge {
+                                                Text("$activeDownloadCount")
+                                            }
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
+                                            contentDescription = tab.title
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
+                                        contentDescription = tab.title
+                                    )
+                                }
                             },
                             label = {
                                 Text(
                                     text = tab.title,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                                 )
                             },
                             modifier = Modifier.testTag("nav_item_${tab.route}")
@@ -124,7 +170,7 @@ fun MainScreen(
                         )
                     }
                     AppTab.MyFiles -> {
-                        DownloadsScreen(
+                        DownloadManagerScreen(
                             viewModel = viewModel,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -140,7 +186,6 @@ fun MainScreen(
         }
     }
 
-    // Overlay Bottom Sheet for quality format selection
     if (isBottomSheetVisible) {
         FormatSelectionBottomSheet(
             viewModel = viewModel,
@@ -168,7 +213,7 @@ fun SplashScreen() {
     )
 
     LaunchedEffect(Unit) {
-        val steps = 40
+        val steps = 30
         for (i in 1..steps) {
             delay(35)
             loadingProgress = i.toFloat() / steps.toFloat()
@@ -178,19 +223,20 @@ fun SplashScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.White),
+            .background(Color.White)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Spacer(modifier = Modifier.height(24.dp))
 
         Box(
-            modifier = Modifier.size(320.dp),
+            modifier = Modifier.size(300.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 170.dp, height = 280.dp)
+                    .size(width = 160.dp, height = 260.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .background(Color(0xFFFFF0F2))
                     .border(5.dp, Color(0xFF263238), RoundedCornerShape(24.dp))
@@ -198,8 +244,8 @@ fun SplashScreen() {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 80.dp)
-                        .size(width = 130.dp, height = 30.dp)
+                        .padding(bottom = 72.dp)
+                        .size(width = 124.dp, height = 30.dp)
                         .clip(RoundedCornerShape(15.dp))
                         .background(Color.White)
                 ) {
@@ -210,16 +256,15 @@ fun SplashScreen() {
                         modifier = Modifier
                             .size(16.dp)
                             .align(Alignment.CenterEnd)
-                            .padding(end = 4.dp)
+                            .padding(end = 6.dp)
                     )
                 }
 
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 40.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                        .padding(top = 36.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Box(
                         modifier = Modifier
@@ -229,10 +274,7 @@ fun SplashScreen() {
                             .border(1.dp, Color(0xFFECEFF1), RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
                                 text = "Velo",
                                 style = MaterialTheme.typography.labelSmall,
@@ -249,70 +291,6 @@ fun SplashScreen() {
                     }
                 }
             }
-
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .offset(x = 100.dp, y = (-20).dp)
-                    .background(Color(0xFFFF1744), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .offset(x = 85.dp, y = 50.dp)
-                    .background(Color(0xFF2979FF), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("f", color = Color.White, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .offset(x = 75.dp, y = (-100).dp)
-                    .background(Color(0xFFE040FB), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.CameraAlt, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .offset(x = (-105).dp, y = (-50).dp)
-                    .background(Color(0xFF00E676), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Chat, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .offset(x = (-110).dp, y = (-110).dp)
-                    .background(Color(0xFFFFD600), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.Image, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .offset(x = (-80).dp, y = 80.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.TouchApp,
-                    contentDescription = null,
-                    tint = Color(0xFFFF8A80),
-                    modifier = Modifier.size(48.dp)
-                )
-            }
         }
 
         Column(
@@ -325,7 +303,7 @@ fun SplashScreen() {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(34.dp)
+                    .height(28.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -351,23 +329,18 @@ fun SplashScreen() {
 
                 Box(
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .offset(x = (280f * loadingProgress).dp - 10.dp)
+                        .align(Alignment.CenterEnd)
+                        .size(20.dp)
+                        .rotate(rotationAngle)
+                        .background(Color(0xFF263238), CircleShape)
+                        .border(1.dp, Color.White, CircleShape),
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(20.dp)
-                            .rotate(rotationAngle)
-                            .background(Color(0xFF263238), CircleShape)
-                            .border(1.dp, Color.White, CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .background(Color(0xFF0084FF), CircleShape)
-                        )
-                    }
+                            .size(6.dp)
+                            .background(Color(0xFF0084FF), CircleShape)
+                    )
                 }
             }
 
@@ -380,7 +353,7 @@ fun SplashScreen() {
         }
 
         Row(
-            modifier = Modifier.padding(bottom = 32.dp),
+            modifier = Modifier.padding(bottom = 28.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {

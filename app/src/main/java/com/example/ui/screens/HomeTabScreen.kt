@@ -2,14 +2,21 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.*
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Clear
@@ -32,9 +39,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.network.VideoStreamExtractor
 import com.example.viewmodel.DownloadViewModel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -46,15 +52,13 @@ fun HomeTabScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val clipboardManager = LocalClipboardManager.current
-    val coroutineScope = rememberCoroutineScope()
     var urlInput by remember { mutableStateOf("") }
-    var isSubmitting by remember { mutableStateOf(false) }
+    val isLoading by viewModel.isLoadingStreamDetails.collectAsState()
 
-    // Pulsing/shining animation for the download button when idle
     val infiniteTransition = rememberInfiniteTransition(label = "pulse_button")
     val buttonScale by infiniteTransition.animateFloat(
         initialValue = 1.0f,
-        targetValue = 1.025f,
+        targetValue = 1.02f,
         animationSpec = infiniteRepeatable(
             animation = tween(1100, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
@@ -62,14 +66,27 @@ fun HomeTabScreen(
         label = "scale"
     )
 
+    val submitUrl: () -> Unit = {
+        focusManager.clearFocus()
+        val normalized = VideoStreamExtractor.normalizeUrl(urlInput)
+        if (normalized != null) {
+            urlInput = normalized
+            viewModel.fetchVideoMetadata(normalized)
+        } else if (urlInput.isBlank()) {
+            Toast.makeText(context, "Please paste or enter a video/audio link first", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Please enter a valid video or audio URL", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color(0xFFE3F2FD),
-                        Color(0xFFFFFFFF)
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                        MaterialTheme.colorScheme.background
                     )
                 )
             ),
@@ -78,11 +95,12 @@ fun HomeTabScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 600.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // Icon Logo Header
             Box(
                 modifier = Modifier
                     .size(80.dp)
@@ -92,13 +110,12 @@ fun HomeTabScreen(
             ) {
                 Icon(
                     imageVector = Icons.Default.ArrowDownward,
-                    contentDescription = "Logo",
-                    tint = Color.White,
-                    modifier = Modifier.size(46.dp)
+                    contentDescription = "Velo Downloader Logo",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(44.dp)
                 )
             }
 
-            // Big Bold App Name & Slogan
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = "Velo Downloader",
@@ -107,24 +124,20 @@ fun HomeTabScreen(
                     color = MaterialTheme.colorScheme.primary,
                     textAlign = TextAlign.Center
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Fast and unrestricted media downloads\nDirectly saved to phone Gallery and Music app",
+                    text = "Paste any video or audio link to detect real formats and MB sizes.\nDownloads save directly to your phone Gallery & Music library.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.Gray,
-                    textAlign = TextAlign.Center,
-                    lineHeight = MaterialTheme.typography.bodyMedium.lineHeight * 1.25
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            // Clean Elevated Card for URL paste input
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White),
-                elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
             ) {
                 Column(
                     modifier = Modifier
@@ -132,7 +145,6 @@ fun HomeTabScreen(
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // Link input box
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
@@ -140,35 +152,43 @@ fun HomeTabScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("home_url_input"),
-                        enabled = !isSubmitting,
+                        enabled = !isLoading,
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Default.Link,
-                                contentDescription = "Link",
+                                contentDescription = "Link icon",
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         },
                         trailingIcon = {
-                            if (urlInput.isNotEmpty() && !isSubmitting) {
-                                IconButton(onClick = { urlInput = "" }) {
+                            if (urlInput.isNotEmpty() && !isLoading) {
+                                IconButton(
+                                    onClick = { urlInput = "" },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
                                     Icon(
                                         imageVector = Icons.Default.Clear,
-                                        contentDescription = "Clear input",
-                                        tint = Color.Gray
+                                        contentDescription = "Clear link"
                                     )
                                 }
-                            } else if (!isSubmitting) {
-                                // Paste icon to quickly copy clipboard text
-                                IconButton(onClick = {
-                                    val clipText = clipboardManager.getText()?.text
-                                    if (!clipText.isNullOrEmpty()) {
-                                        urlInput = clipText
-                                        Toast.makeText(context, "Link pasted from clipboard", Toast.LENGTH_SHORT).show()
-                                    }
-                                }) {
+                            } else if (!isLoading) {
+                                IconButton(
+                                    onClick = {
+                                        val clipText = clipboardManager.getText()?.text
+                                        if (!clipText.isNullOrEmpty()) {
+                                            urlInput = clipText.trim()
+                                            Toast.makeText(context, "Link pasted from clipboard", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("home_paste_button")
+                                ) {
                                     Icon(
                                         imageVector = Icons.Default.ContentPaste,
-                                        contentDescription = "Paste",
+                                        contentDescription = "Paste from clipboard",
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
@@ -176,47 +196,22 @@ fun HomeTabScreen(
                         },
                         shape = RoundedCornerShape(16.dp),
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() })
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                        keyboardActions = KeyboardActions(onGo = { submitUrl() })
                     )
 
-                    // Button to trigger format selection bottom sheet
                     Button(
-                        onClick = {
-                            focusManager.clearFocus()
-                            val url = urlInput.trim()
-                            if (url.isNotEmpty()) {
-                                if (url.startsWith("http://") || url.startsWith("https://") || url.contains("youtu")) {
-                                    isSubmitting = true
-                                    coroutineScope.launch {
-                                        // Open format chooser dialog directly
-                                        viewModel.fetchVideoMetadata(url)
-                                        delay(500)
-                                        isSubmitting = false
-                                    }
-                                } else {
-                                    Toast.makeText(context, "Please enter a valid link", Toast.LENGTH_SHORT).show()
-                                }
-                            } else {
-                                Toast.makeText(context, "Please paste or enter a link first", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        enabled = !isSubmitting,
+                        onClick = submitUrl,
+                        enabled = !isLoading,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp)
-                            .scale(if (isSubmitting) 0.98f else buttonScale)
+                            .scale(if (isLoading) 0.98f else buttonScale)
                             .testTag("home_download_button"),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = Color.White,
-                            disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
-                            disabledContentColor = Color.White
-                        )
+                        shape = RoundedCornerShape(16.dp)
                     ) {
                         AnimatedVisibility(
-                            visible = isSubmitting,
+                            visible = isLoading,
                             enter = fadeIn(),
                             exit = fadeOut()
                         ) {
@@ -227,18 +222,17 @@ fun HomeTabScreen(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
-                                    color = Color.White
+                                    color = MaterialTheme.colorScheme.onPrimary
                                 )
                                 Text(
-                                    text = "Analyzing Format...",
+                                    text = "Fetching Real Formats...",
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
 
-                        if (!isSubmitting) {
+                        if (!isLoading) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -246,11 +240,10 @@ fun HomeTabScreen(
                                 Icon(
                                     imageVector = Icons.Default.Download,
                                     contentDescription = "Download",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
                                 Text(
-                                    text = "Choose Format & Download",
+                                    text = "Analyze Formats & Download",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -260,25 +253,20 @@ fun HomeTabScreen(
                 }
             }
 
-            // Quick Example Chips for immediate testing
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                SuggestionChip(
-                    onClick = {
-                        urlInput = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-                    },
-                    label = { Text("Sample YouTube Video", style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.weight(1f)
-                )
-                SuggestionChip(
-                    onClick = {
-                        urlInput = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-                    },
-                    label = { Text("Sample Audio MP3", style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.weight(1f)
-                )
+                OutlinedButton(
+                    onClick = onNavigateToMyFiles,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("home_view_downloads_button"),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("Open Download Manager", maxLines = 1)
+                }
             }
         }
     }

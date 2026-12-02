@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,6 +25,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
 import java.io.File
 
@@ -40,12 +43,21 @@ fun MeTabScreen(
     var showClearCacheDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
 
+    var permissionStatus by remember { mutableStateOf(PermissionHelper.getPermissionStatus(context)) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        permissionStatus = PermissionHelper.getPermissionStatus(context)
+        if (permissionStatus.allGranted) {
+            Toast.makeText(context, "All required permissions granted!", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top App Bar
         TopAppBar(
             title = {
                 Text(
@@ -65,12 +77,14 @@ fun MeTabScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // User / App Profile Header
+            // App Profile Header
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f))
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f)
+                    )
                 ) {
                     Row(
                         modifier = Modifier
@@ -96,13 +110,13 @@ fun MeTabScreen(
 
                         Column {
                             Text(
-                                text = "Velo Downloader Pro",
+                                text = "Velo Downloader",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "High-Speed Media Engine v1.0",
+                                text = "Real-Time Media & Gallery Engine",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -112,7 +126,7 @@ fun MeTabScreen(
                                 color = MaterialTheme.colorScheme.primary
                             ) {
                                 Text(
-                                    text = "UNRESTRICTED ACCESS",
+                                    text = "GALLERY & RANGE RESUME",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
@@ -124,6 +138,61 @@ fun MeTabScreen(
                 }
             }
 
+            // Permissions Section
+            item {
+                Text(
+                    text = "Storage & App Permissions",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
+                )
+            }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        SettingActionRow(
+                            icon = Icons.Default.Folder,
+                            title = "Gallery & Media Storage Access",
+                            trailingText = if (permissionStatus.hasStoragePermission) "Granted" else "Tap to Grant",
+                            testTagName = "settings_storage_permission_row",
+                            onClick = {
+                                val storagePerms = PermissionHelper.getRequiredStoragePermissions().toTypedArray()
+                                permissionLauncher.launch(storagePerms)
+                            }
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+
+                        SettingActionRow(
+                            icon = Icons.Default.Notifications,
+                            title = "Background Download Notifications",
+                            trailingText = if (permissionStatus.hasNotificationPermission) "Granted" else "Tap to Grant",
+                            testTagName = "settings_notification_permission_row",
+                            onClick = {
+                                val all = PermissionHelper.getAllRequiredRuntimePermissions()
+                                permissionLauncher.launch(all)
+                            }
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+
+                        SettingActionRow(
+                            icon = Icons.Default.Settings,
+                            title = "Open Android App Permissions",
+                            trailingText = "System Settings",
+                            testTagName = "settings_open_system_permissions",
+                            onClick = { PermissionHelper.openAppSettings(context) }
+                        )
+                    }
+                }
+            }
+
             // Download Configurations Section
             item {
                 Text(
@@ -131,7 +200,7 @@ fun MeTabScreen(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp)
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                 )
             }
 
@@ -144,8 +213,8 @@ fun MeTabScreen(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         SettingSwitchRow(
                             icon = Icons.Default.Speed,
-                            title = "Turbo Multi-threaded Download",
-                            subtitle = "Accelerates media buffering using concurrent chunks",
+                            title = "Resume Interrupted Transfers",
+                            subtitle = "Uses HTTP Byte-Range headers to pause & resume downloads",
                             checked = highSpeedEnabled,
                             onCheckedChange = { highSpeedEnabled = it }
                         )
@@ -154,8 +223,8 @@ fun MeTabScreen(
 
                         SettingSwitchRow(
                             icon = Icons.Default.Wifi,
-                            title = "Download over Wi-Fi only",
-                            subtitle = "Prevents downloading on cellular mobile data",
+                            title = "Prefer Wi-Fi Networks",
+                            subtitle = "Save mobile data while downloading large HD videos",
                             checked = wifiOnlyEnabled,
                             onCheckedChange = { wifiOnlyEnabled = it }
                         )
@@ -170,7 +239,7 @@ fun MeTabScreen(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp)
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                 )
             }
 
@@ -185,6 +254,7 @@ fun MeTabScreen(
                             icon = Icons.Default.CleaningServices,
                             title = "Clear Cache & Temp Files",
                             trailingText = cacheSize,
+                            testTagName = "settings_clear_cache_row",
                             onClick = { showClearCacheDialog = true }
                         )
 
@@ -194,6 +264,7 @@ fun MeTabScreen(
                             icon = Icons.Default.DeleteForever,
                             title = "Purge All Downloaded Records",
                             trailingText = "Database Reset",
+                            testTagName = "settings_purge_downloads_row",
                             onClick = {
                                 viewModel.clearAllDownloads()
                                 Toast.makeText(context, "Downloads wiped cleanly", Toast.LENGTH_SHORT).show()
@@ -210,7 +281,7 @@ fun MeTabScreen(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp)
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp)
                 )
             }
 
@@ -225,6 +296,7 @@ fun MeTabScreen(
                             icon = Icons.Default.Info,
                             title = "About Velo Downloader",
                             trailingText = "v1.0.0",
+                            testTagName = "settings_about_row",
                             onClick = { showAboutDialog = true }
                         )
 
@@ -234,8 +306,11 @@ fun MeTabScreen(
                             icon = Icons.Default.Share,
                             title = "Copy App Information",
                             trailingText = "Clipboard",
+                            testTagName = "settings_share_row",
                             onClick = {
-                                clipboardManager.setText(AnnotatedString("Velo Downloader - Fast and safe Android media downloader"))
+                                clipboardManager.setText(
+                                    AnnotatedString("Velo Downloader - Real-time video & audio downloader with direct Gallery saving")
+                                )
                                 Toast.makeText(context, "App info copied to clipboard", Toast.LENGTH_SHORT).show()
                             }
                         )
@@ -249,7 +324,7 @@ fun MeTabScreen(
         AlertDialog(
             onDismissRequest = { showClearCacheDialog = false },
             title = { Text("Clear Temporary Cache", fontWeight = FontWeight.Bold) },
-            text = { Text("This will remove temporary stream buffers and preview thumbnails. Your saved downloads will not be affected.") },
+            text = { Text("This will remove temporary thumbnails and caches. Your saved Gallery and Music files will not be affected.") },
             confirmButton = {
                 Button(onClick = {
                     try {
@@ -278,8 +353,8 @@ fun MeTabScreen(
             title = { Text("About Velo Downloader", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Velo Downloader is an Android media downloader supporting ultra-fast parallel video and audio downloads.")
-                    Text("Features include automatic metadata extraction, live speed tracking in notification drawer, and background service execution.")
+                    Text("Velo Downloader extracts real video and audio streams with exact MB sizes and saves completed media directly to your device Gallery and Music library.")
+                    Text("Supports OkHttp background transfers, HTTP Range pause/resume, and automatic video+audio muxing.")
                 }
             },
             confirmButton = {
@@ -302,6 +377,7 @@ fun SettingSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
             .clickable { onCheckedChange(!checked) }
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -339,12 +415,15 @@ fun SettingActionRow(
     icon: ImageVector,
     title: String,
     trailingText: String,
+    testTagName: String = "",
     onClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
             .clickable { onClick() }
+            .then(if (testTagName.isNotEmpty()) Modifier.testTag(testTagName) else Modifier)
             .padding(16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
@@ -366,7 +445,8 @@ fun SettingActionRow(
         Text(
             text = trailingText,
             style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.SemiBold
         )
     }
 }
@@ -376,7 +456,7 @@ private fun getCacheSize(context: Context): String {
         val size = getFolderSize(context.cacheDir)
         val mb = size / (1024 * 1024)
         if (mb > 0) "$mb MB" else "${size / 1024} KB"
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         "0 KB"
     }
 }

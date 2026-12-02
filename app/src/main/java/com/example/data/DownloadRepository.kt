@@ -39,31 +39,90 @@ class DownloadRepository(private val context: Context) {
         downloadDao.updateStatus(id, status)
     }
 
+    suspend fun markFailed(id: Int, errorMessage: String) {
+        downloadDao.markFailed(id, errorMessage)
+    }
+
+    suspend fun markCompleted(id: Int, finalSize: Long, galleryUri: String, filePath: String) {
+        downloadDao.markCompleted(id, finalSize, galleryUri, filePath)
+    }
+
+    suspend fun updateSupportsResume(id: Int, supportsResume: Boolean) {
+        downloadDao.updateSupportsResume(id, supportsResume)
+    }
+
     suspend fun delete(download: DownloadEntity) {
+        cleanupLocalAndMediaFiles(download)
         downloadDao.deleteDownload(download)
     }
 
     suspend fun deleteById(id: Int) {
+        downloadDao.getDownloadByIdOneShot(id)?.let { cleanupLocalAndMediaFiles(it) }
         downloadDao.deleteDownloadById(id)
     }
 
-    fun startDownload(downloadId: Int) {
-        val intent = Intent(context, DownloadService::class.java).apply {
-            action = DownloadService.ACTION_START_DOWNLOAD
-            putExtra(DownloadService.EXTRA_DOWNLOAD_ID, downloadId)
+    private fun cleanupLocalAndMediaFiles(download: DownloadEntity) {
+        try {
+            if (download.galleryUri.startsWith("content://")) {
+                context.contentResolver.delete(android.net.Uri.parse(download.galleryUri), null, null)
+            }
+        } catch (_: Exception) {
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        try {
+            if (download.filePath.isNotBlank()) {
+                val file = java.io.File(download.filePath)
+                if (file.exists()) file.delete()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val activeDir = java.io.File(context.filesDir, "active_downloads")
+            listOf(
+                "media_${download.id}.part",
+                "video_${download.id}.part",
+                "audio_${download.id}.part",
+                "merged_${download.id}.mp4"
+            ).forEach { name ->
+                val f = java.io.File(activeDir, name)
+                if (f.exists()) f.delete()
+            }
+        } catch (_: Exception) {
         }
     }
 
+    fun startDownload(downloadId: Int) {
+        dispatchServiceAction(DownloadService.ACTION_START_DOWNLOAD, downloadId, foreground = true)
+    }
+
+    fun pauseDownload(downloadId: Int) {
+        dispatchServiceAction(DownloadService.ACTION_PAUSE_DOWNLOAD, downloadId, foreground = false)
+    }
+
+    fun resumeDownload(downloadId: Int) {
+        dispatchServiceAction(DownloadService.ACTION_RESUME_DOWNLOAD, downloadId, foreground = true)
+    }
+
     fun cancelDownload(downloadId: Int) {
+        dispatchServiceAction(DownloadService.ACTION_CANCEL_DOWNLOAD, downloadId, foreground = false)
+    }
+
+    fun retryDownload(downloadId: Int) {
+        dispatchServiceAction(DownloadService.ACTION_START_DOWNLOAD, downloadId, foreground = true)
+    }
+
+    private fun dispatchServiceAction(actionName: String, downloadId: Int, foreground: Boolean) {
         val intent = Intent(context, DownloadService::class.java).apply {
-            action = DownloadService.ACTION_CANCEL_DOWNLOAD
+            action = actionName
             putExtra(DownloadService.EXTRA_DOWNLOAD_ID, downloadId)
         }
-        context.startService(intent)
+        try {
+            if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
     }
 }
