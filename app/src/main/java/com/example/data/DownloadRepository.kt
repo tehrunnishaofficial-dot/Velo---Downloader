@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import com.example.service.DownloadService
+import com.example.util.MediaMuxerHelper
 import kotlinx.coroutines.flow.Flow
+import java.security.MessageDigest
 
 class DownloadRepository(private val context: Context) {
     private val prefs = context.getSharedPreferences("velo_prefs", Context.MODE_PRIVATE)
@@ -12,12 +14,107 @@ class DownloadRepository(private val context: Context) {
     private val downloadDao = database.downloadDao()
 
     val allDownloads: Flow<List<DownloadEntity>> = downloadDao.getAllDownloads()
+    val privateDownloads: Flow<List<DownloadEntity>> = downloadDao.getPrivateDownloads()
 
     fun getIsDarkTheme(): Boolean = prefs.getBoolean("is_dark_theme", true)
 
     fun setIsDarkTheme(isDark: Boolean) {
         prefs.edit().putBoolean("is_dark_theme", isDark).apply()
     }
+
+    // =========================================================================
+    // PRIVATE VAULT PASSWORD & BACKUP RECOVERY SECURITY
+    // =========================================================================
+
+    fun isVaultPasswordSet(): Boolean {
+        val primary = prefs.getString("vault_primary_hash", null)
+        val backup = prefs.getString("vault_backup_hash", null)
+        return !primary.isNullOrBlank() && !backup.isNullOrBlank()
+    }
+
+    fun setupVaultPasswords(primary: String, backup: String) {
+        prefs.edit()
+            .putString("vault_primary_hash", hashSecret(primary))
+            .putString("vault_backup_hash", hashSecret(backup))
+            .apply()
+    }
+
+    fun verifyPrimaryPassword(password: String): Boolean {
+        val saved = prefs.getString("vault_primary_hash", null) ?: return false
+        return saved == hashSecret(password)
+    }
+
+    fun verifyBackupPassword(backupPassword: String): Boolean {
+        val saved = prefs.getString("vault_backup_hash", null) ?: return false
+        return saved == hashSecret(backupPassword)
+    }
+
+    fun resetPrimaryPasswordWithBackup(backupPassword: String, newPrimary: String): Boolean {
+        if (!verifyBackupPassword(backupPassword)) return false
+        prefs.edit()
+            .putString("vault_primary_hash", hashSecret(newPrimary))
+            .apply()
+        return true
+    }
+
+    private fun hashSecret(input: String): String {
+        val salted = "velo_vault_v1::${input.trim()}"
+        val bytes = MessageDigest.getInstance("SHA-256").digest(salted.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    suspend fun hideToPrivateVault(download: DownloadEntity): Boolean {
+        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
+            .ifBlank { if (isVideo) "mp4" else "m4a" }
+        val privatePath = MediaMuxerHelper.moveToPrivateVault(
+            context = context,
+            downloadId = download.id,
+            galleryUri = download.galleryUri,
+            filePath = download.filePath,
+            ext = ext
+        )
+        return if (privatePath != null) {
+            downloadDao.updatePrivacy(
+                id = download.id,
+                isPrivate = true,
+                galleryUri = "",
+                filePath = privatePath
+            )
+            true
+        } else {
+            false
+        }
+    }
+
+    suspend fun unhideFromPrivateVault(download: DownloadEntity): Boolean {
+        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
+            .ifBlank { if (isVideo) "mp4" else "m4a" }
+        val restored = MediaMuxerHelper.restoreFromPrivateVault(
+            context = context,
+            privateFilePath = download.filePath,
+            displayTitle = download.title,
+            ext = ext,
+            mimeType = download.mimeType,
+            isVideo = isVideo
+        )
+        return if (restored != null) {
+            downloadDao.updatePrivacy(
+                id = download.id,
+                isPrivate = false,
+                galleryUri = restored.first,
+                filePath = restored.second
+            )
+            true
+        } else {
+            false
+        }
+    }
+
+    // =========================================================================
+    // DOWNLOAD DATABASE & FOREGROUND SERVICE OPERATIONS
+    // =========================================================================
 
     fun getDownloadById(id: Int): Flow<DownloadEntity?> = downloadDao.getDownloadById(id)
 
@@ -102,6 +199,7 @@ class DownloadRepository(private val context: Context) {
                 val f = java.io.File(activeDir, name)
                 if (f.exists()) f.delete()
             }
+            java.io.File(activeDir, "hls_${download.id}").deleteRecursively()
         } catch (_: Exception) {
         }
     }

@@ -26,5 +26,6 @@ data class DownloadEntity(
     val thumbnailUrl: String = "",
     val mediaType: String = "Video", // Video or Audio
     val duration: String = "--:--",
+    val isPrivate: Boolean = false,
     val timestamp: Long = System.currentTimeMillis()
 )

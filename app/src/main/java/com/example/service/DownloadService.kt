@@ -28,13 +28,19 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class DownloadService : Service() {
 
@@ -326,13 +332,41 @@ class DownloadService : Service() {
     private suspend fun executeRealDownload(download: DownloadEntity) {
         val workDir = getWorkingDir()
         val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
-        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
+        var ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
             .lowercase()
             .ifBlank { if (isVideo) "mp4" else "m4a" }
+        var effectiveMime = download.mimeType
+
+        val urlClean = download.downloadUrl.substringBefore("?").lowercase()
+        val looksHlsByUrlOrMime = urlClean.endsWith(".m3u8") ||
+            urlClean.endsWith(".m3u") ||
+            download.downloadUrl.contains(".m3u8", ignoreCase = true) ||
+            download.mimeType.contains("mpegurl", ignoreCase = true)
+
+        val isHlsStream = if (looksHlsByUrlOrMime) {
+            true
+        } else if (download.audioStreamUrl.isBlank() &&
+            !download.downloadUrl.contains("googlevideo.com", ignoreCase = true)
+        ) {
+            val ua = VideoStreamExtractor.resolveUserAgentForUrl(download.downloadUrl, download.requestUserAgent)
+            val probe = VideoStreamExtractor.probeMediaUrl(download.downloadUrl, ua, download.sourceUrl)
+            probe?.mimeType?.contains("mpegurl", ignoreCase = true) == true
+        } else {
+            false
+        }
 
         val finalReadyFile: File
 
-        if (download.audioStreamUrl.isNotBlank()) {
+        if (isHlsStream) {
+            val (hlsFile, hlsExt) = executeHlsDownload(download, workDir)
+            finalReadyFile = hlsFile
+            ext = hlsExt
+            if (hlsExt == "ts") {
+                effectiveMime = "video/mp2t"
+            } else if (hlsExt == "mp4") {
+                effectiveMime = "video/mp4"
+            }
+        } else if (download.audioStreamUrl.isNotBlank()) {
             val videoPart = File(workDir, "video_${download.id}.part")
             val audioPart = File(workDir, "audio_${download.id}.part")
             val mergedFile = File(workDir, "merged_${download.id}.mp4")
@@ -410,7 +444,7 @@ class DownloadService : Service() {
             sourceFile = finalReadyFile,
             displayTitle = download.title,
             ext = ext,
-            mimeType = download.mimeType,
+            mimeType = effectiveMime,
             isVideo = isVideo
         )
 
@@ -422,6 +456,313 @@ class DownloadService : Service() {
         )
 
         showCompletedNotification(download.id, download.title, !isVideo)
+    }
+
+    private data class HlsSegmentSpec(
+        val index: Int,
+        val url: String,
+        val sequenceNumber: Long,
+        val keyUri: String?,
+        val ivHex: String?
+    )
+
+    private fun buildHlsRequest(url: String, userAgent: String, referer: String): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .header("Accept", "*/*")
+        if (referer.startsWith("http") && !url.contains("googlevideo.com", ignoreCase = true)) {
+            builder.header("Referer", referer)
+            referer.toHttpUrlOrNull()?.let { r ->
+                builder.header("Origin", "${r.scheme}://${r.host}")
+            }
+        }
+        return builder.build()
+    }
+
+    private fun fetchUrlText(downloadId: Int, url: String, userAgent: String, referer: String): String {
+        val call = okHttpClient.newCall(buildHlsRequest(url, userAgent, referer))
+        activeCalls[downloadId] = call
+        val resp = call.execute()
+        resp.use { r ->
+            if (r.code == 403 || r.code == 410) {
+                throw HttpBlockedException(r.code, "HTTP ${r.code}: ${r.message.ifBlank { "Forbidden" }}")
+            }
+            if (!r.isSuccessful) {
+                throw IOException("HTTP ${r.code}: Playlist unavailable")
+            }
+            return r.body?.string() ?: throw IOException("Empty HLS playlist")
+        }
+    }
+
+    private fun fetchUrlBytes(downloadId: Int, url: String, userAgent: String, referer: String): ByteArray {
+        val call = okHttpClient.newCall(buildHlsRequest(url, userAgent, referer))
+        activeCalls[downloadId] = call
+        val resp = call.execute()
+        resp.use { r ->
+            if (r.code == 403 || r.code == 410) {
+                throw HttpBlockedException(r.code, "HTTP ${r.code}: ${r.message.ifBlank { "Forbidden" }}")
+            }
+            if (!r.isSuccessful) {
+                throw IOException("HTTP ${r.code}: Segment unavailable")
+            }
+            return r.body?.bytes() ?: throw IOException("Empty segment body")
+        }
+    }
+
+    private suspend fun executeHlsDownload(download: DownloadEntity, workDir: File): Pair<File, String> {
+        ensureNotPausedOrCancelled(download.id)
+        val userAgent = VideoStreamExtractor.resolveUserAgentForUrl(download.downloadUrl, download.requestUserAgent)
+        val referer = download.sourceUrl.ifBlank { download.downloadUrl }
+
+        var mediaPlaylistUrl = download.downloadUrl
+        var playlistText = fetchUrlText(download.id, mediaPlaylistUrl, userAgent, referer)
+
+        // If master playlist, select the highest-bandwidth stream automatically
+        if (playlistText.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
+            val baseHttpUrl = mediaPlaylistUrl.toHttpUrlOrNull()
+            val lines = playlistText.lines()
+            var bestBandwidth = -1L
+            var bestVariantUrl: String? = null
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i].trim()
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    val bwMatch = Regex("BANDWIDTH=(\\d+)").find(line)
+                    val bw = bwMatch?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    var nextUrl: String? = null
+                    var j = i + 1
+                    while (j < lines.size) {
+                        val candidate = lines[j].trim()
+                        if (candidate.isNotEmpty() && !candidate.startsWith("#")) {
+                            nextUrl = candidate
+                            break
+                        }
+                        j++
+                    }
+                    if (nextUrl != null) {
+                        val resolved = baseHttpUrl?.resolve(nextUrl)?.toString() ?: nextUrl
+                        if (bw >= bestBandwidth || bestVariantUrl == null) {
+                            bestBandwidth = bw
+                            bestVariantUrl = resolved
+                        }
+                    }
+                    i = j
+                }
+                i++
+            }
+            if (bestVariantUrl != null) {
+                mediaPlaylistUrl = bestVariantUrl
+                playlistText = fetchUrlText(download.id, mediaPlaylistUrl, userAgent, referer)
+            }
+        }
+
+        val mediaBaseUrl = mediaPlaylistUrl.toHttpUrlOrNull()
+        var initMapUrl: String? = null
+        var mediaSeq = 0L
+        var currentKeyUri: String? = null
+        var currentIvHex: String? = null
+        val segments = mutableListOf<HlsSegmentSpec>()
+
+        for (rawLine in playlistText.lines()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
+                    mediaSeq = line.substringAfter(":").trim().toLongOrNull() ?: 0L
+                }
+                line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                    val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                    if (!uri.isNullOrBlank()) {
+                        initMapUrl = mediaBaseUrl?.resolve(uri)?.toString() ?: uri
+                    }
+                }
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                    val method = Regex("METHOD=([^,\\s]+)").find(line)?.groupValues?.get(1)?.uppercase()
+                    if (method == "NONE") {
+                        currentKeyUri = null
+                        currentIvHex = null
+                    } else if (method == "AES-128") {
+                        val keyRaw = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                        currentKeyUri = if (!keyRaw.isNullOrBlank()) {
+                            mediaBaseUrl?.resolve(keyRaw)?.toString() ?: keyRaw
+                        } else null
+                        currentIvHex = Regex("IV=0[xX]([0-9a-fA-F]+)").find(line)?.groupValues?.get(1)
+                    }
+                }
+                !line.startsWith("#") -> {
+                    val segUrl = mediaBaseUrl?.resolve(line)?.toString() ?: line
+                    val idx = segments.size
+                    segments.add(
+                        HlsSegmentSpec(
+                            index = idx,
+                            url = segUrl,
+                            sequenceNumber = mediaSeq + idx,
+                            keyUri = currentKeyUri,
+                            ivHex = currentIvHex
+                        )
+                    )
+                }
+            }
+        }
+
+        if (segments.isEmpty()) {
+            throw IOException("HLS playlist contains no video segments")
+        }
+
+        val hlsDir = File(workDir, "hls_${download.id}").apply { if (!exists()) mkdirs() }
+        val initFile = File(hlsDir, "init.seg")
+        if (initMapUrl != null && (!initFile.exists() || initFile.length() <= 0L)) {
+            val initBytes = fetchUrlBytes(download.id, initMapUrl, userAgent, referer)
+            initFile.writeBytes(initBytes)
+        }
+
+        val keyCache = mutableMapOf<String, ByteArray>()
+        var downloadedBytes = if (initFile.exists()) initFile.length() else 0L
+        var completedCount = 0
+        val totalSegments = segments.size
+
+        // Count segments already completed from a previous paused session
+        for (seg in segments) {
+            val f = File(hlsDir, String.format("seg_%05d.bin", seg.index))
+            if (f.exists() && f.length() > 0L) {
+                downloadedBytes += f.length()
+                completedCount++
+            }
+        }
+
+        var lastUpdateMillis = System.currentTimeMillis()
+        var bytesInPeriod = 0L
+        var speedText = ""
+
+        for (seg in segments) {
+            currentCoroutineContext().ensureActive()
+            ensureNotPausedOrCancelled(download.id)
+
+            val segFile = File(hlsDir, String.format("seg_%05d.bin", seg.index))
+            if (segFile.exists() && segFile.length() > 0L) {
+                continue
+            }
+
+            val rawBytes = fetchUrlBytes(download.id, seg.url, userAgent, referer)
+            val finalBytes = if (!seg.keyUri.isNullOrBlank()) {
+                val keyBytes = keyCache.getOrPut(seg.keyUri) {
+                    fetchUrlBytes(download.id, seg.keyUri, userAgent, referer)
+                }
+                decryptAes128(rawBytes, keyBytes, seg.ivHex, seg.sequenceNumber)
+            } else {
+                rawBytes
+            }
+
+            val tmpFile = File(hlsDir, String.format("seg_%05d.tmp", seg.index))
+            tmpFile.writeBytes(finalBytes)
+            if (segFile.exists()) segFile.delete()
+            if (!tmpFile.renameTo(segFile)) {
+                tmpFile.copyTo(segFile, overwrite = true)
+                tmpFile.delete()
+            }
+
+            completedCount++
+            downloadedBytes += finalBytes.size
+            bytesInPeriod += finalBytes.size
+
+            val avgBytesPerSeg = (downloadedBytes / completedCount.coerceAtLeast(1)).coerceAtLeast(1L)
+            val estimatedTotal = (avgBytesPerSeg * totalSegments)
+                .coerceAtLeast(download.totalSize)
+                .coerceAtLeast(downloadedBytes)
+            val progressPct = ((completedCount * 90) / totalSegments).coerceIn(1, 90)
+
+            val now = System.currentTimeMillis()
+            if (now - lastUpdateMillis >= 450L || completedCount == totalSegments) {
+                val elapsedSec = ((now - lastUpdateMillis).coerceAtLeast(1L)) / 1000.0
+                speedText = formatSpeed((bytesInPeriod / elapsedSec).toLong())
+                bytesInPeriod = 0L
+                lastUpdateMillis = now
+
+                repository.updateProgress(
+                    id = download.id,
+                    downloadedSize = downloadedBytes,
+                    totalSize = estimatedTotal,
+                    progress = progressPct,
+                    status = "DOWNLOADING",
+                    speedText = "$speedText • $completedCount/$totalSegments"
+                )
+                showProgressNotification(
+                    downloadId = download.id,
+                    title = download.title,
+                    progress = progressPct,
+                    speed = "$speedText ($completedCount/$totalSegments)"
+                )
+            }
+        }
+
+        ensureNotPausedOrCancelled(download.id)
+
+        return if (initMapUrl != null && initFile.exists()) {
+            // fMP4 HLS stream -> concatenate init + fragments directly into MP4
+            val mp4Out = File(workDir, "hls_ready_${download.id}.mp4")
+            if (mp4Out.exists()) mp4Out.delete()
+            FileOutputStream(mp4Out).use { out ->
+                FileInputStream(initFile).use { inp -> inp.copyTo(out, 32 * 1024) }
+                for (seg in segments) {
+                    val segFile = File(hlsDir, String.format("seg_%05d.bin", seg.index))
+                    if (segFile.exists()) {
+                        FileInputStream(segFile).use { inp -> inp.copyTo(out, 32 * 1024) }
+                    }
+                }
+            }
+            hlsDir.deleteRecursively()
+            Pair(mp4Out, "mp4")
+        } else {
+            // MPEG-TS HLS stream -> concatenate and remux to MP4
+            val rawTs = File(workDir, "hls_raw_${download.id}.ts")
+            if (rawTs.exists()) rawTs.delete()
+            FileOutputStream(rawTs).use { out ->
+                for (seg in segments) {
+                    val segFile = File(hlsDir, String.format("seg_%05d.bin", seg.index))
+                    if (segFile.exists()) {
+                        FileInputStream(segFile).use { inp -> inp.copyTo(out, 32 * 1024) }
+                    }
+                }
+            }
+            hlsDir.deleteRecursively()
+
+            repository.updateProgress(
+                id = download.id,
+                downloadedSize = rawTs.length(),
+                totalSize = rawTs.length(),
+                progress = 95,
+                status = "MERGING",
+                speedText = "Converting stream to MP4..."
+            )
+            showProgressNotification(download.id, download.title, 95, "Converting HLS to MP4...")
+
+            val mp4Out = File(workDir, "hls_ready_${download.id}.mp4")
+            if (mp4Out.exists()) mp4Out.delete()
+            val remuxed = MediaMuxerHelper.remuxTsToMp4(rawTs, mp4Out)
+            if (remuxed && mp4Out.exists() && mp4Out.length() > 0L) {
+                try { rawTs.delete() } catch (_: Exception) {}
+                Pair(mp4Out, "mp4")
+            } else {
+                Pair(rawTs, "ts")
+            }
+        }
+    }
+
+    private fun decryptAes128(data: ByteArray, keyBytes: ByteArray, ivHex: String?, sequenceNumber: Long): ByteArray {
+        if (keyBytes.size != 16) return data
+        val ivBytes = if (!ivHex.isNullOrBlank()) {
+            val padded = ivHex.padStart(32, '0').takeLast(32)
+            ByteArray(16) { idx -> padded.substring(idx * 2, idx * 2 + 2).toInt(16).toByte() }
+        } else {
+            ByteBuffer.allocate(16).apply {
+                putLong(0L)
+                putLong(sequenceNumber)
+            }.array()
+        }
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(ivBytes))
+        return cipher.doFinal(data)
     }
 
     private suspend fun streamWithRangeResume(
@@ -444,6 +785,9 @@ class DownloadService : Service() {
 
         if (download.sourceUrl.startsWith("http") && !url.contains("googlevideo.com", ignoreCase = true)) {
             reqBuilder.header("Referer", download.sourceUrl)
+            download.sourceUrl.toHttpUrlOrNull()?.let { r ->
+                reqBuilder.header("Origin", "${r.scheme}://${r.host}")
+            }
         }
 
         if (existingBytes > 0L) {
@@ -608,12 +952,19 @@ class DownloadService : Service() {
             File(workDir, "media_$downloadId.part"),
             File(workDir, "video_$downloadId.part"),
             File(workDir, "audio_$downloadId.part"),
-            File(workDir, "merged_$downloadId.mp4")
+            File(workDir, "merged_$downloadId.mp4"),
+            File(workDir, "hls_raw_$downloadId.ts"),
+            File(workDir, "hls_ready_$downloadId.mp4")
         ).forEach { file ->
             try {
                 if (file.exists()) file.delete()
             } catch (_: Exception) {
             }
+        }
+        try {
+            val hlsDir = File(workDir, "hls_$downloadId")
+            if (hlsDir.exists()) hlsDir.deleteRecursively()
+        } catch (_: Exception) {
         }
     }
 

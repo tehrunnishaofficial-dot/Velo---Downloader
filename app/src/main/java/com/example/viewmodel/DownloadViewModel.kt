@@ -10,12 +10,14 @@ import com.example.network.ExtractionResult
 import com.example.network.MediaFormatOption
 import com.example.network.ParsedVideoMetadata
 import com.example.network.VideoStreamExtractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class FeedItem(
@@ -33,6 +35,12 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
 
     val allDownloads: StateFlow<List<DownloadEntity>> = repository.allDownloads
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val privateDownloads: StateFlow<List<DownloadEntity>> = repository.privateDownloads
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isVaultConfigured = MutableStateFlow(repository.isVaultPasswordSet())
+    val isVaultConfigured: StateFlow<Boolean> = _isVaultConfigured.asStateFlow()
 
     private val _isBottomSheetVisible = MutableStateFlow(false)
     val isBottomSheetVisible: StateFlow<Boolean> = _isBottomSheetVisible.asStateFlow()
@@ -75,6 +83,41 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
     fun setDarkTheme(isDark: Boolean) {
         _isDarkTheme.value = isDark
         repository.setIsDarkTheme(isDark)
+    }
+
+    fun setupVaultPasswords(primary: String, backup: String) {
+        repository.setupVaultPasswords(primary, backup)
+        _isVaultConfigured.value = true
+    }
+
+    fun verifyVaultPrimaryPassword(password: String): Boolean {
+        return repository.verifyPrimaryPassword(password)
+    }
+
+    fun resetVaultPasswordWithBackup(backupPassword: String, newPrimary: String): Boolean {
+        val ok = repository.resetPrimaryPasswordWithBackup(backupPassword, newPrimary)
+        if (ok) {
+            _isVaultConfigured.value = repository.isVaultPasswordSet()
+        }
+        return ok
+    }
+
+    fun hideToPrivateVault(download: DownloadEntity, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                repository.hideToPrivateVault(download)
+            }
+            onResult(ok)
+        }
+    }
+
+    fun unhideFromPrivateVault(download: DownloadEntity, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                repository.unhideFromPrivateVault(download)
+            }
+            onResult(ok)
+        }
     }
 
     fun handleSharedUrl(sharedText: String) {

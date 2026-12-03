@@ -9,9 +9,11 @@ import android.widget.Toast
 import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -267,10 +269,13 @@ fun ActiveDownloadCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CompletedOrFailedDownloadCard(
     download: DownloadEntity,
     onPlay: () -> Unit,
+    onLongPress: () -> Unit = {},
+    onHideToVault: () -> Unit = {},
     onOpenInGallery: () -> Unit,
     onRetry: () -> Unit,
     onDelete: () -> Unit
@@ -300,7 +305,11 @@ fun CompletedOrFailedDownloadCard(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(18.dp))
-            .clickable(enabled = isCompleted) { onPlay() }
+            .combinedClickable(
+                enabled = isCompleted,
+                onClick = { onPlay() },
+                onLongClick = { onLongPress() }
+            )
             .testTag("download_item_card_${download.id}"),
         shape = RoundedCornerShape(18.dp),
         color = velo.card.copy(alpha = 0.95f),
@@ -519,6 +528,14 @@ fun CompletedOrFailedDownloadCard(
                                 onClick = {
                                     expandedMenu = false
                                     onPlay()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Hide to Private Vault", fontWeight = FontWeight.Bold, color = NeonMagentaBright) },
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = NeonMagentaBright) },
+                                onClick = {
+                                    expandedMenu = false
+                                    onHideToVault()
                                 }
                             )
                             DropdownMenuItem(

@@ -72,6 +72,62 @@ object MediaMuxerHelper {
         }
     }
 
+    /**
+     * Remuxes a concatenated MPEG-TS (.ts) HLS stream into a standard playable MP4 container.
+     */
+    fun remuxTsToMp4(tsFile: File, outputMp4: File): Boolean {
+        var extractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        return try {
+            extractor = MediaExtractor().apply { setDataSource(tsFile.absolutePath) }
+            val trackCount = extractor.trackCount
+            if (trackCount <= 0) return false
+
+            outputMp4.parentFile?.mkdirs()
+            muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            val trackMap = mutableMapOf<Int, Int>()
+            for (i in 0 until trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    extractor.selectTrack(i)
+                    val muxTrack = muxer.addTrack(format)
+                    trackMap[i] = muxTrack
+                }
+            }
+            if (trackMap.isEmpty()) return false
+
+            muxer.start()
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            while (true) {
+                val sampleTrack = extractor.sampleTrackIndex
+                if (sampleTrack < 0) break
+                val targetTrack = trackMap[sampleTrack]
+                if (targetTrack != null) {
+                    buffer.clear()
+                    val sampleSize = extractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                    bufferInfo.flags = extractor.sampleFlags
+                    muxer.writeSampleData(targetTrack, buffer, bufferInfo)
+                }
+                extractor.advance()
+            }
+            outputMp4.exists() && outputMp4.length() > 0L
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        } finally {
+            try { muxer?.stop() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            try { extractor?.release() } catch (_: Exception) {}
+        }
+    }
+
     private fun findTrackIndex(extractor: MediaExtractor, mimePrefix: String): Int {
         for (i in 0 until extractor.trackCount) {
             val format = extractor.getTrackFormat(i)
@@ -106,10 +162,91 @@ object MediaMuxerHelper {
     }
 
     /**
+     * Moves a completed video/short out of public Gallery into the app-private Private Vault folder
+     * so other gallery/file apps cannot see it while locked.
+     */
+    fun moveToPrivateVault(
+        context: Context,
+        downloadId: Int,
+        galleryUri: String,
+        filePath: String,
+        ext: String
+    ): String? {
+        val vaultDir = File(context.filesDir, "private_vault").apply { if (!exists()) mkdirs() }
+        val cleanExt = ext.lowercase().removePrefix(".").ifBlank { "mp4" }
+        val destFile = File(vaultDir, "vault_${downloadId}_${System.currentTimeMillis()}.$cleanExt")
+
+        return try {
+            var copied = false
+            if (galleryUri.startsWith("content://")) {
+                context.contentResolver.openInputStream(Uri.parse(galleryUri))?.use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        input.copyTo(output, bufferSize = 32 * 1024)
+                    }
+                    copied = destFile.exists() && destFile.length() > 0L
+                }
+            }
+            if (!copied && filePath.isNotBlank()) {
+                val src = File(filePath)
+                if (src.exists() && src.length() > 0L) {
+                    src.copyTo(destFile, overwrite = true)
+                    copied = destFile.exists() && destFile.length() > 0L
+                }
+            }
+
+            if (!copied) {
+                if (destFile.exists()) destFile.delete()
+                return null
+            }
+
+            // Remove public Gallery copy now that private vault copy is verified
+            if (galleryUri.startsWith("content://")) {
+                try {
+                    context.contentResolver.delete(Uri.parse(galleryUri), null, null)
+                } catch (_: Exception) {
+                }
+            }
+            if (filePath.isNotBlank()) {
+                try {
+                    val f = File(filePath)
+                    if (f.exists() && f.absolutePath != destFile.absolutePath) f.delete()
+                } catch (_: Exception) {
+                }
+            }
+
+            destFile.absolutePath
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    /**
+     * Restores a file from the Private Vault back into the public Android Gallery or Music library.
+     */
+    fun restoreFromPrivateVault(
+        context: Context,
+        privateFilePath: String,
+        displayTitle: String,
+        ext: String,
+        mimeType: String,
+        isVideo: Boolean
+    ): Pair<String, String>? {
+        val src = File(privateFilePath)
+        if (!src.exists() || src.length() <= 0L) return null
+        return saveToPublicGalleryOrMusic(
+            context = context,
+            sourceFile = src,
+            displayTitle = displayTitle,
+            ext = ext,
+            mimeType = mimeType,
+            isVideo = isVideo
+        )
+    }
+
+    /**
      * Saves the completed file directly into the public Android Gallery (Movies/VeloDownloader)
      * or Music library (Music/VeloDownloader) via MediaStore on API 29+, or public storage + MediaScanner on older APIs.
-     *
-     * Returns Pair(publicUriString, publicPathOrOriginalPath)
      */
     fun saveToPublicGalleryOrMusic(
         context: Context,
@@ -162,7 +299,6 @@ object MediaMuxerHelper {
                     }
                     resolver.update(insertedUri, completedValues, null, null)
 
-                    // Delete internal temp file since MediaStore now holds the public Gallery/Music copy
                     try {
                         sourceFile.delete()
                     } catch (_: Exception) {}
@@ -209,7 +345,6 @@ object MediaMuxerHelper {
             }
         }
 
-        // Fallback to local app file URI if public MediaStore fails
         val fallbackUri = try {
             FileProvider.getUriForFile(
                 context,
