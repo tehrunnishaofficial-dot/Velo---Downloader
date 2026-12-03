@@ -1,10 +1,12 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -20,6 +22,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -28,6 +32,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.network.MediaFormatOption
+import com.example.ui.theme.LocalVeloColors
+import com.example.ui.theme.NeonMagentaBright
+import com.example.ui.theme.NeonPurpleDeep
+import com.example.ui.theme.NeonVioletBright
 import com.example.viewmodel.DownloadViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -37,6 +45,7 @@ fun FormatSelectionBottomSheet(
     onDismiss: () -> Unit,
     onFormatSelected: () -> Unit
 ) {
+    val velo = LocalVeloColors.current
     val context = LocalContext.current
     val metadata by viewModel.parsedVideoMetadata.collectAsState()
     val isLoading by viewModel.isLoadingStreamDetails.collectAsState()
@@ -45,8 +54,19 @@ fun FormatSelectionBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.surface,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
+        containerColor = velo.surface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .size(width = 44.dp, height = 4.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.horizontalGradient(listOf(NeonMagentaBright, NeonVioletBright))
+                    )
+            )
+        },
         modifier = Modifier.testTag("format_selection_sheet")
     ) {
         Column(
@@ -55,7 +75,6 @@ fun FormatSelectionBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Header Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -64,8 +83,8 @@ fun FormatSelectionBottomSheet(
                 Text(
                     text = "Select Download Quality",
                     style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
+                    fontWeight = FontWeight.ExtraBold,
+                    color = velo.textPrimary
                 )
                 IconButton(
                     onClick = onDismiss,
@@ -74,7 +93,7 @@ fun FormatSelectionBottomSheet(
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close quality selector",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = velo.textSecondary
                     )
                 }
             }
@@ -92,25 +111,24 @@ fun FormatSelectionBottomSheet(
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             CircularProgressIndicator(
-                                color = MaterialTheme.colorScheme.primary,
+                                color = velo.accentPrimary,
                                 strokeWidth = 3.dp
                             )
                             Text(
                                 text = "Extracting real stream formats & file sizes...",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = velo.textSecondary
                             )
                         }
                     }
                 }
 
                 metadataError != null -> {
-                    Card(
+                    Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-                        )
+                        shape = RoundedCornerShape(18.dp),
+                        color = velo.card,
+                        border = BorderStroke(1.dp, velo.error.copy(alpha = 0.6f))
                     ) {
                         Column(
                             modifier = Modifier
@@ -122,35 +140,50 @@ fun FormatSelectionBottomSheet(
                             Icon(
                                 imageVector = Icons.Default.ErrorOutline,
                                 contentDescription = "Extraction error",
-                                tint = MaterialTheme.colorScheme.error,
+                                tint = velo.error,
                                 modifier = Modifier.size(40.dp)
                             )
                             Text(
                                 text = "Unable to Extract Real Streams",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = velo.textPrimary
                             )
                             Text(
                                 text = metadataError ?: "Unknown error",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = velo.textSecondary
                             )
-                            Button(
-                                onClick = { viewModel.retryLastAnalysis() },
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(NeonMagentaBright, NeonVioletBright, NeonPurpleDeep)
+                                        )
+                                    )
+                                    .clickable { viewModel.retryLastAnalysis() }
                                     .testTag("retry_extract_button"),
-                                shape = RoundedCornerShape(12.dp)
+                                contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Retry",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Retry Link Analysis")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Retry",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Retry Link Analysis",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }
@@ -159,54 +192,59 @@ fun FormatSelectionBottomSheet(
                 metadata != null -> {
                     val data = metadata!!
 
-                    // Media Preview Card
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                            .padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = velo.card,
+                        border = BorderStroke(1.dp, velo.border.copy(alpha = 0.55f))
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
-                                .size(width = 84.dp, height = 56.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (data.thumbnailUrl.isNotEmpty()) {
-                                AsyncImage(
-                                    model = data.thumbnailUrl,
-                                    contentDescription = "Media thumbnail",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 84.dp, height = 56.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(velo.elevated),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (data.thumbnailUrl.isNotEmpty()) {
+                                    AsyncImage(
+                                        model = data.thumbnailUrl,
+                                        contentDescription = "Media thumbnail",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = if (data.mediaType == "Audio") Icons.Default.MusicNote else Icons.Default.Videocam,
+                                        contentDescription = null,
+                                        tint = velo.accentPrimary
+                                    )
+                                }
+                            }
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = data.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = velo.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                            } else {
-                                Icon(
-                                    imageVector = if (data.mediaType == "Audio") Icons.Default.MusicNote else Icons.Default.Videocam,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
+                                Spacer(modifier = Modifier.height(3.dp))
+                                val prefix = if (data.isShort) "Short • " else ""
+                                Text(
+                                    text = "${prefix}Duration: ${data.duration} • ${data.formats.size} formats",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = velo.accentPrimary
                                 )
                             }
-                        }
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = data.title,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "Duration: ${data.duration} • ${data.formats.size} real formats found",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
                         }
                     }
 
@@ -225,7 +263,7 @@ fun FormatSelectionBottomSheet(
                                     text = "Video Formats (Saves directly to Gallery)",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = velo.accentPrimary,
                                     modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
                                 )
                             }
@@ -246,7 +284,7 @@ fun FormatSelectionBottomSheet(
                                     text = "Audio Formats (Saves directly to Music)",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.secondary,
+                                    color = velo.accentSecondary,
                                     modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
                                 )
                             }
@@ -275,17 +313,20 @@ fun FormatOptionRow(
     testTagName: String,
     onClick: () -> Unit
 ) {
+    val velo = LocalVeloColors.current
     val isVideo = option.fileType == "Video"
+    val accentColor = if (isVideo) velo.accentPrimary else velo.accentSecondary
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 56.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .defaultMinSize(minHeight = 58.dp)
+            .clip(RoundedCornerShape(16.dp))
             .clickable { onClick() }
             .testTag(testTagName),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-        shape = RoundedCornerShape(14.dp)
+        color = velo.card,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.48f)),
+        shape = RoundedCornerShape(16.dp)
     ) {
         Row(
             modifier = Modifier
@@ -299,18 +340,27 @@ fun FormatOptionRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = if (isVideo) Icons.Default.Videocam else Icons.Default.MusicNote,
-                    contentDescription = null,
-                    tint = if (isVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(24.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(accentColor.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isVideo) Icons.Default.Videocam else Icons.Default.MusicNote,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = option.label,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = velo.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -323,17 +373,17 @@ fun FormatOptionRow(
                             text = "${option.ext.uppercase()} • ${option.sizeLabel}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = velo.textSecondary
                         )
                         if (isVideo && !option.isCombined) {
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer
+                                color = velo.accentSecondary.copy(alpha = 0.18f)
                             ) {
                                 Text(
                                     text = "Auto-Mux Audio",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    color = velo.accentSecondary,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                 )
                             }
@@ -342,12 +392,22 @@ fun FormatOptionRow(
                 }
             }
 
-            Icon(
-                imageVector = Icons.Default.Download,
-                contentDescription = "Download ${option.label}",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp)
-            )
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.linearGradient(listOf(NeonMagentaBright, NeonPurpleDeep))
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = "Download ${option.label}",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.data.DownloadEntity
 import com.example.data.DownloadRepository
+import com.example.network.ExtractionResult
 import com.example.network.VideoStreamExtractor
 import com.example.util.MediaMuxerHelper
 import kotlinx.coroutines.CancellationException
@@ -36,6 +37,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class DownloadService : Service() {
+
+    private class HttpBlockedException(val code: Int, message: String) : IOException(message)
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeJobs = ConcurrentHashMap<Int, Job>()
@@ -68,9 +71,6 @@ class DownloadService : Service() {
         const val ACTION_RESUME_DOWNLOAD = "com.example.action.RESUME_DOWNLOAD"
         const val ACTION_CANCEL_DOWNLOAD = "com.example.action.CANCEL_DOWNLOAD"
         const val EXTRA_DOWNLOAD_ID = "com.example.extra.DOWNLOAD_ID"
-
-        private const val DOWNLOAD_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     }
 
     override fun onCreate() {
@@ -135,7 +135,7 @@ class DownloadService : Service() {
                     .apply { setReferenceCounted(false) }
             }
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(30 * 60 * 1000L) // 30 minutes max safety timeout
+                wakeLock?.acquire(30 * 60 * 1000L)
             }
         } catch (_: Exception) {
         }
@@ -164,7 +164,7 @@ class DownloadService : Service() {
         acquireWakeLockIfNeeded()
 
         val job = serviceScope.launch {
-            val download = repository.getDownloadByIdOneShot(downloadId)
+            var download = repository.getDownloadByIdOneShot(downloadId)
             if (download == null) {
                 activeJobs.remove(downloadId)
                 checkStopSelf()
@@ -186,7 +186,34 @@ class DownloadService : Service() {
                     speed = if (download.downloadedSize > 0) "Resuming..." else "Connecting..."
                 )
 
-                executeRealDownload(download)
+                try {
+                    executeRealDownload(download)
+                } catch (blocked: HttpBlockedException) {
+                    // Automatic 403 / 410 mirror refresh from sourceUrl
+                    if (download.sourceUrl.isNotBlank() &&
+                        (download.sourceUrl.startsWith("http://") || download.sourceUrl.startsWith("https://"))
+                    ) {
+                        ensureNotPausedOrCancelled(downloadId)
+                        repository.updateProgress(
+                            id = downloadId,
+                            downloadedSize = 0L,
+                            totalSize = download.totalSize,
+                            progress = 0,
+                            status = "DOWNLOADING",
+                            speedText = "Refreshing mirror..."
+                        )
+                        val refreshed = refreshBlockedStream(download)
+                        if (refreshed != null) {
+                            cleanupTempPartsOnly(downloadId)
+                            download = refreshed
+                            executeRealDownload(download)
+                        } else {
+                            throw blocked
+                        }
+                    } else {
+                        throw blocked
+                    }
+                }
             } catch (_: CancellationException) {
                 if (pausedIds.contains(downloadId)) {
                     val latest = repository.getDownloadByIdOneShot(downloadId)
@@ -233,6 +260,39 @@ class DownloadService : Service() {
         activeJobs[downloadId] = job
     }
 
+    private suspend fun refreshBlockedStream(download: DownloadEntity): DownloadEntity? {
+        return try {
+            when (val res = VideoStreamExtractor.extract(download.sourceUrl)) {
+                is ExtractionResult.Success -> {
+                    val formats = res.metadata.formats
+                    val sameType = formats.filter { it.fileType == download.mediaType }
+                    val picked = sameType.firstOrNull {
+                        it.label.equals(download.formatLabel, ignoreCase = true)
+                    } ?: sameType.firstOrNull {
+                        it.isCombined
+                    } ?: sameType.firstOrNull() ?: formats.firstOrNull()
+
+                    if (picked != null) {
+                        repository.updateStreamUrls(
+                            id = download.id,
+                            downloadUrl = picked.downloadUrl,
+                            audioStreamUrl = picked.audioStreamUrl,
+                            requestUserAgent = picked.requestUserAgent
+                        )
+                        download.copy(
+                            downloadUrl = picked.downloadUrl,
+                            audioStreamUrl = picked.audioStreamUrl,
+                            requestUserAgent = picked.requestUserAgent
+                        )
+                    } else null
+                }
+                is ExtractionResult.Error -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun pauseDownloadTask(downloadId: Int) {
         pausedIds.add(downloadId)
         activeCalls.remove(downloadId)?.cancel()
@@ -273,12 +333,12 @@ class DownloadService : Service() {
         val finalReadyFile: File
 
         if (download.audioStreamUrl.isNotBlank()) {
-            // Adaptive HD stream: download video stream + audio stream separately with resume support, then mux!
             val videoPart = File(workDir, "video_${download.id}.part")
             val audioPart = File(workDir, "audio_${download.id}.part")
             val mergedFile = File(workDir, "merged_${download.id}.mp4")
 
-            val audioProbe = VideoStreamExtractor.probeMediaUrl(download.audioStreamUrl)
+            val audioUa = VideoStreamExtractor.resolveUserAgentForUrl(download.audioStreamUrl, download.requestUserAgent)
+            val audioProbe = VideoStreamExtractor.probeMediaUrl(download.audioStreamUrl, audioUa)
             val audioEstimatedTotal = (audioProbe?.contentLength ?: 0L).coerceAtLeast(0L)
             val knownCombinedTotal = download.totalSize.coerceAtLeast(0L)
 
@@ -370,15 +430,21 @@ class DownloadService : Service() {
         partFile: File,
         baseDownloadedOffset: Long,
         overrideKnownTotal: Long,
-        allowFreshRetryOn416: Boolean = true
+        allowFreshRetryOn416: Boolean = true,
+        allowNoRangeRetryOn403: Boolean = true
     ): Long {
         ensureNotPausedOrCancelled(download.id)
 
+        val userAgent = VideoStreamExtractor.resolveUserAgentForUrl(url, download.requestUserAgent)
         val existingBytes = if (partFile.exists()) partFile.length() else 0L
         val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", DOWNLOAD_USER_AGENT)
+            .header("User-Agent", userAgent)
             .header("Accept", "*/*")
+
+        if (download.sourceUrl.startsWith("http") && !url.contains("googlevideo.com", ignoreCase = true)) {
+            reqBuilder.header("Referer", download.sourceUrl)
+        }
 
         if (existingBytes > 0L) {
             reqBuilder.header("Range", "bytes=$existingBytes-")
@@ -389,8 +455,25 @@ class DownloadService : Service() {
 
         val response = call.execute()
         response.use { resp ->
+            if ((resp.code == 403 || resp.code == 410) && existingBytes > 0L && allowNoRangeRetryOn403) {
+                partFile.delete()
+                return streamWithRangeResume(
+                    download = download,
+                    url = url,
+                    partFile = partFile,
+                    baseDownloadedOffset = baseDownloadedOffset,
+                    overrideKnownTotal = overrideKnownTotal,
+                    allowFreshRetryOn416 = false,
+                    allowNoRangeRetryOn403 = false
+                )
+            }
+
+            if (resp.code == 403 || resp.code == 410) {
+                throw HttpBlockedException(resp.code, "HTTP ${resp.code}: ${resp.message.ifBlank { "Forbidden" }}")
+            }
+
             if (resp.code == 416 && existingBytes > 0L) {
-                val contentRange = resp.header("Content-Range") // e.g., bytes */123456
+                val contentRange = resp.header("Content-Range")
                 val rangeTotal = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
                 if (rangeTotal > 0L && existingBytes >= rangeTotal) {
                     return existingBytes
@@ -403,7 +486,8 @@ class DownloadService : Service() {
                         partFile = partFile,
                         baseDownloadedOffset = baseDownloadedOffset,
                         overrideKnownTotal = overrideKnownTotal,
-                        allowFreshRetryOn416 = false
+                        allowFreshRetryOn416 = false,
+                        allowNoRangeRetryOn403 = allowNoRangeRetryOn403
                     )
                 }
             }
@@ -518,7 +602,7 @@ class DownloadService : Service() {
         }
     }
 
-    private fun cleanupTempParts(downloadId: Int, filePath: String) {
+    private fun cleanupTempPartsOnly(downloadId: Int) {
         val workDir = getWorkingDir()
         listOf(
             File(workDir, "media_$downloadId.part"),
@@ -531,6 +615,10 @@ class DownloadService : Service() {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun cleanupTempParts(downloadId: Int, filePath: String) {
+        cleanupTempPartsOnly(downloadId)
         if (filePath.isNotBlank()) {
             try {
                 val f = File(filePath)

@@ -10,6 +10,7 @@ data class DownloadEntity(
     val sourceUrl: String,
     val downloadUrl: String,
     val audioStreamUrl: String = "",
+    val requestUserAgent: String = "",
     val filePath: String,
     val galleryUri: String = "",
     val mimeType: String,
@@ -20,6 +21,7 @@ data class DownloadEntity(
     val status: String = "QUEUED", // QUEUED, DOWNLOADING, PAUSED, MERGING, COMPLETED, FAILED, CANCELLED
     val errorMessage: String = "",
     val supportsResume: Boolean = true,
+    val isShort: Boolean = false,
     val formatLabel: String, // e.g. "1080p MP4 (HD Video + Audio)"
     val thumbnailUrl: String = "",
     val mediaType: String = "Video", // Video or Audio

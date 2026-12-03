@@ -7,8 +7,10 @@ import android.os.Looper
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -20,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
@@ -33,6 +36,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.data.DownloadEntity
+import com.example.network.VideoStreamExtractor
+import com.example.ui.theme.LocalVeloColors
+import com.example.ui.theme.NeonMagentaBright
+import com.example.ui.theme.NeonPurpleDeep
+import com.example.ui.theme.NeonVioletBright
 import com.example.util.MediaMuxerHelper
 import java.io.File
 
@@ -43,16 +51,18 @@ fun ActiveDownloadCard(
     onResume: () -> Unit,
     onCancel: () -> Unit
 ) {
+    val velo = LocalVeloColors.current
     val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+    val isShort = download.isShort || VideoStreamExtractor.isShortUrl(download.sourceUrl)
     val isPaused = download.status == "PAUSED"
     val isMerging = download.status == "MERGING"
     val isQueued = download.status == "QUEUED"
 
     val statusColor = when (download.status) {
-        "PAUSED" -> MaterialTheme.colorScheme.tertiary
-        "MERGING" -> MaterialTheme.colorScheme.secondary
-        "QUEUED" -> MaterialTheme.colorScheme.outline
-        else -> MaterialTheme.colorScheme.primary
+        "PAUSED" -> Color(0xFFE69128)
+        "MERGING" -> velo.accentSecondary
+        "QUEUED" -> velo.textSecondary
+        else -> velo.accentPrimary
     }
 
     val statusText = when (download.status) {
@@ -62,15 +72,14 @@ fun ActiveDownloadCard(
         else -> "Downloading"
     }
 
-    Card(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(horizontal = 16.dp, vertical = 2.dp)
             .testTag("active_download_card_${download.id}"),
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-        )
+        color = velo.card.copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.55f))
     ) {
         Column(
             modifier = Modifier
@@ -87,11 +96,16 @@ fun ActiveDownloadCard(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(statusColor.copy(alpha = 0.14f)),
+                        .background(statusColor.copy(alpha = 0.16f))
+                        .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isVideo) Icons.Default.Videocam else Icons.Default.MusicNote,
+                        imageVector = when {
+                            isShort -> Icons.Default.Bolt
+                            isVideo -> Icons.Default.Videocam
+                            else -> Icons.Default.MusicNote
+                        },
                         contentDescription = null,
                         tint = statusColor,
                         modifier = Modifier.size(24.dp)
@@ -105,16 +119,16 @@ fun ActiveDownloadCard(
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = velo.textPrimary
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = statusColor.copy(alpha = 0.15f)
+                            color = statusColor.copy(alpha = 0.16f)
                         ) {
                             Text(
                                 text = statusText,
@@ -127,7 +141,7 @@ fun ActiveDownloadCard(
                         Text(
                             text = download.formatLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = velo.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -135,16 +149,18 @@ fun ActiveDownloadCard(
                 }
 
                 if (!isMerging) {
-                    FilledTonalIconButton(
+                    IconButton(
                         onClick = { if (isPaused) onResume() else onPause() },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .background(velo.elevated)
                             .testTag("pause_resume_button_${download.id}")
                     ) {
                         Icon(
                             imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
                             contentDescription = if (isPaused) "Resume download" else "Pause download",
-                            tint = MaterialTheme.colorScheme.primary
+                            tint = velo.accentPrimary
                         )
                     }
                 }
@@ -158,7 +174,7 @@ fun ActiveDownloadCard(
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Cancel download",
-                        tint = MaterialTheme.colorScheme.error
+                        tint = velo.error
                     )
                 }
             }
@@ -170,18 +186,33 @@ fun ActiveDownloadCard(
                         .height(7.dp)
                         .clip(RoundedCornerShape(4.dp)),
                     color = statusColor,
-                    trackColor = MaterialTheme.colorScheme.outlineVariant
+                    trackColor = velo.elevated
                 )
             } else {
-                LinearProgressIndicator(
-                    progress = { (download.progress / 100f).coerceIn(0f, 1f) },
+                val progressFraction = (download.progress / 100f).coerceIn(0f, 1f)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(7.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = statusColor,
-                    trackColor = MaterialTheme.colorScheme.outlineVariant
-                )
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(velo.elevated)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progressFraction)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = if (isPaused) {
+                                        listOf(Color(0xFFE69128), Color(0xFFFF8A65))
+                                    } else {
+                                        listOf(NeonPurpleDeep, NeonVioletBright, NeonMagentaBright)
+                                    }
+                                )
+                            )
+                    )
+                }
             }
 
             Row(
@@ -220,14 +251,14 @@ fun ActiveDownloadCard(
                         Icon(
                             imageVector = if (isPaused) Icons.Default.PauseCircle else Icons.Default.Speed,
                             contentDescription = null,
-                            tint = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary,
+                            tint = if (isPaused) Color(0xFFE69128) else velo.accentSecondary,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
                             text = rightLabel,
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
+                            color = if (isPaused) Color(0xFFE69128) else velo.accentSecondary
                         )
                     }
                 }
@@ -244,8 +275,10 @@ fun CompletedOrFailedDownloadCard(
     onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val velo = LocalVeloColors.current
     var expandedMenu by remember { mutableStateOf(false) }
     val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+    val isShort = download.isShort || VideoStreamExtractor.isShortUrl(download.sourceUrl)
     val isFailed = download.status == "FAILED"
     val isCancelled = download.status == "CANCELLED"
     val isCompleted = download.status == "COMPLETED"
@@ -260,22 +293,18 @@ fun CompletedOrFailedDownloadCard(
         }
     }
 
-    Card(
+    val borderColor = if (isFailed) velo.error.copy(alpha = 0.6f) else velo.border.copy(alpha = 0.55f)
+
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(18.dp))
             .clickable(enabled = isCompleted) { onPlay() }
             .testTag("download_item_card_${download.id}"),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isFailed) {
-                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
-            } else {
-                MaterialTheme.colorScheme.surface
-            }
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        shape = RoundedCornerShape(18.dp),
+        color = velo.card.copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, borderColor)
     ) {
         Row(
             modifier = Modifier
@@ -286,7 +315,7 @@ fun CompletedOrFailedDownloadCard(
         ) {
             // Thumbnail
             Box(
-                modifier = Modifier.size(width = 74.dp, height = 56.dp),
+                modifier = Modifier.size(width = 76.dp, height = 58.dp),
                 contentAlignment = Alignment.CenterStart
             ) {
                 if (!isVideo) {
@@ -300,9 +329,10 @@ fun CompletedOrFailedDownloadCard(
 
                 Box(
                     modifier = Modifier
-                        .size(width = 60.dp, height = 54.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                        .size(width = if (isVideo) 76.dp else 58.dp, height = 56.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(velo.elevated)
+                        .border(0.8.dp, velo.border.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     if (download.thumbnailUrl.isNotEmpty()) {
@@ -314,9 +344,13 @@ fun CompletedOrFailedDownloadCard(
                         )
                     } else {
                         Icon(
-                            imageVector = if (isVideo) Icons.Default.VideoLibrary else Icons.Default.MusicNote,
+                            imageVector = when {
+                                isShort -> Icons.Default.Bolt
+                                isVideo -> Icons.Default.VideoLibrary
+                                else -> Icons.Default.MusicNote
+                            },
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = velo.accentPrimary,
                             modifier = Modifier.size(26.dp)
                         )
                     }
@@ -324,8 +358,16 @@ fun CompletedOrFailedDownloadCard(
                     if (isCompleted) {
                         Box(
                             modifier = Modifier
-                                .size(24.dp)
-                                .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(
+                                            NeonMagentaBright.copy(alpha = 0.88f),
+                                            NeonPurpleDeep.copy(alpha = 0.88f)
+                                        )
+                                    )
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -336,43 +378,64 @@ fun CompletedOrFailedDownloadCard(
                             )
                         }
                     }
+
+                    if (isShort) {
+                        Surface(
+                            color = NeonMagentaBright,
+                            shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                        ) {
+                            Text(
+                                text = "SHORT",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                 }
             }
 
-            // Title & Badges
+            // Title, Badges & Metadata
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = download.title,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    color = velo.textPrimary,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(5.dp))
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val badgeBg = when {
-                        isFailed -> MaterialTheme.colorScheme.errorContainer
-                        isCancelled -> MaterialTheme.colorScheme.surfaceVariant
-                        isVideo -> MaterialTheme.colorScheme.primaryContainer
-                        else -> MaterialTheme.colorScheme.secondaryContainer
+                        isFailed -> velo.error.copy(alpha = 0.16f)
+                        isCancelled -> velo.elevated
+                        isShort -> velo.accentPrimary.copy(alpha = 0.16f)
+                        isVideo -> velo.accentSecondary.copy(alpha = 0.16f)
+                        else -> velo.success.copy(alpha = 0.16f)
                     }
                     val badgeFg = when {
-                        isFailed -> MaterialTheme.colorScheme.onErrorContainer
-                        isCancelled -> MaterialTheme.colorScheme.onSurfaceVariant
-                        isVideo -> MaterialTheme.colorScheme.onPrimaryContainer
-                        else -> MaterialTheme.colorScheme.onSecondaryContainer
+                        isFailed -> velo.error
+                        isCancelled -> velo.textSecondary
+                        isShort -> velo.accentPrimary
+                        isVideo -> velo.accentSecondary
+                        else -> velo.success
                     }
                     val badgeLabel = when {
                         isFailed -> "Failed"
                         isCancelled -> "Cancelled"
-                        isVideo -> "Saved in Gallery"
-                        else -> "Saved in Music"
+                        isShort -> "Shorts • Gallery"
+                        isVideo -> "Gallery"
+                        else -> "Music"
                     }
 
                     Surface(
@@ -384,7 +447,8 @@ fun CompletedOrFailedDownloadCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = badgeFg,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            maxLines = 1
                         )
                     }
 
@@ -393,94 +457,104 @@ fun CompletedOrFailedDownloadCard(
                     Text(
                         text = "$sizeText • $ext",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = velo.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 if (isFailed && download.errorMessage.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(3.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = download.errorMessage,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
+                        color = velo.error,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            if (isFailed || isCancelled) {
-                FilledTonalIconButton(
-                    onClick = onRetry,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("retry_button_${download.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "Retry download",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-
-            Box {
-                IconButton(
-                    onClick = { expandedMenu = true },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("more_options_${download.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "File options",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = expandedMenu,
-                    onDismissRequest = { expandedMenu = false }
-                ) {
-                    if (isCompleted) {
-                        DropdownMenuItem(
-                            text = { Text("Play inside app", fontWeight = FontWeight.Bold) },
-                            leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                            onClick = {
-                                expandedMenu = false
-                                onPlay()
-                            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isFailed || isCancelled) {
+                    IconButton(
+                        onClick = onRetry,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .background(velo.elevated)
+                            .testTag("retry_button_${download.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Retry download",
+                            tint = velo.accentPrimary
                         )
-                        DropdownMenuItem(
-                            text = { Text(if (isVideo) "Open in Gallery / Player" else "Open in Music Player") },
-                            leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, tint = MaterialTheme.colorScheme.secondary) },
-                            onClick = {
-                                expandedMenu = false
-                                onOpenInGallery()
-                            }
-                        )
-                        HorizontalDivider()
-                    } else {
-                        DropdownMenuItem(
-                            text = { Text("Retry download", fontWeight = FontWeight.Bold) },
-                            leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                            onClick = {
-                                expandedMenu = false
-                                onRetry()
-                            }
-                        )
-                        HorizontalDivider()
                     }
-                    DropdownMenuItem(
-                        text = { Text("Delete permanently", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-                        onClick = {
-                            expandedMenu = false
-                            onDelete()
+                }
+
+                Box {
+                    IconButton(
+                        onClick = { expandedMenu = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("more_options_${download.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "File options",
+                            tint = velo.textSecondary
+                        )
+                    }
+
+                    DropdownMenu(
+                        expanded = expandedMenu,
+                        onDismissRequest = { expandedMenu = false },
+                        containerColor = velo.surface
+                    ) {
+                        if (isCompleted) {
+                            DropdownMenuItem(
+                                text = { Text("Play Full Screen", fontWeight = FontWeight.Bold, color = velo.textPrimary) },
+                                leadingIcon = { Icon(Icons.Default.PlayArrow, contentDescription = null, tint = velo.accentPrimary) },
+                                onClick = {
+                                    expandedMenu = false
+                                    onPlay()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (isVideo) "Open in Gallery / Player" else "Open in Music Player",
+                                        color = velo.textPrimary
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.OpenInNew, contentDescription = null, tint = velo.accentSecondary) },
+                                onClick = {
+                                    expandedMenu = false
+                                    onOpenInGallery()
+                                }
+                            )
+                            HorizontalDivider(color = velo.border.copy(alpha = 0.25f))
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Retry download", fontWeight = FontWeight.Bold, color = velo.textPrimary) },
+                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, tint = velo.accentPrimary) },
+                                onClick = {
+                                    expandedMenu = false
+                                    onRetry()
+                                }
+                            )
+                            HorizontalDivider(color = velo.border.copy(alpha = 0.25f))
                         }
-                    )
+                        DropdownMenuItem(
+                            text = { Text("Delete permanently", color = velo.error) },
+                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = velo.error) },
+                            onClick = {
+                                expandedMenu = false
+                                onDelete()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -491,15 +565,15 @@ fun CompletedOrFailedDownloadCard(
 fun VinylDisc(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val radius = size.width / 2f
-        drawCircle(color = Color(0xFF263238), radius = radius)
+        drawCircle(color = Color(0xFF1A0C30), radius = radius)
         for (i in 1..4) {
             drawCircle(
-                color = Color.White.copy(alpha = 0.15f),
+                color = NeonVioletBright.copy(alpha = 0.25f),
                 radius = radius * (1f - (i * 0.15f)),
                 style = Stroke(width = 1.dp.toPx())
             )
         }
-        drawCircle(color = Color(0xFF0084FF), radius = radius * 0.35f)
+        drawCircle(color = NeonMagentaBright, radius = radius * 0.34f)
     }
 }
 
@@ -520,91 +594,92 @@ fun InAppVideoPlayerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
-        Surface(
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surface
+                .fillMaxSize()
+                .background(Color.Black)
         ) {
-            Column(
+            if (playableUri != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            controller.setAnchorView(this)
+                            setMediaController(controller)
+                            setVideoURI(playableUri)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = mediaItem.isShort
+                                start()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                Toast.makeText(context, "Unable to play inside app, try Open in Gallery", Toast.LENGTH_SHORT).show()
+                                false
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .align(Alignment.Center)
+                )
+            } else {
+                Text(
+                    text = "Video file not found on device storage.",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.minimumInteractiveComponentSize()
                 ) {
-                    Text(
-                        text = mediaItem.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "Close video player")
-                    }
-                }
-
-                if (playableUri != null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        AndroidView(
-                            factory = { ctx ->
-                                VideoView(ctx).apply {
-                                    val controller = MediaController(ctx)
-                                    controller.setAnchorView(this)
-                                    setMediaController(controller)
-                                    setVideoURI(playableUri)
-                                    setOnPreparedListener { mp ->
-                                        mp.isLooping = false
-                                        start()
-                                    }
-                                    setOnErrorListener { _, _, _ ->
-                                        Toast.makeText(context, "Unable to play inside app, try Open in Gallery", Toast.LENGTH_SHORT).show()
-                                        false
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                } else {
-                    Text(
-                        text = "Video file not found on device storage.",
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodyMedium
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close fullscreen player",
+                        tint = Color.White
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                Text(
+                    text = mediaItem.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp)
+                )
+
+                TextButton(
+                    onClick = onOpenInGallery,
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = onOpenInGallery,
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Open in Gallery")
-                    }
+                    Icon(
+                        imageVector = Icons.Default.OpenInNew,
+                        contentDescription = null,
+                        tint = NeonMagentaBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Gallery", color = Color.White, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -616,6 +691,7 @@ fun FloatingAudioPlayer(
     mediaItem: DownloadEntity,
     onClose: () -> Unit
 ) {
+    val velo = LocalVeloColors.current
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
     var currentPosition by remember { mutableStateOf(0) }
@@ -675,10 +751,13 @@ fun FloatingAudioPlayer(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(12.dp)
-            .clip(RoundedCornerShape(20.dp)),
-        color = MaterialTheme.colorScheme.surfaceColorAtElevation(6.dp),
-        shadowElevation = 12.dp
+            .padding(12.dp),
+        shape = RoundedCornerShape(22.dp),
+        color = velo.surface.copy(alpha = 0.97f),
+        border = BorderStroke(
+            1.2.dp,
+            Brush.horizontalGradient(listOf(NeonMagentaBright, velo.border, NeonPurpleDeep))
+        )
     ) {
         Column(
             modifier = Modifier
@@ -699,14 +778,16 @@ fun FloatingAudioPlayer(
                     Box(
                         modifier = Modifier
                             .size(44.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.secondaryContainer),
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                Brush.linearGradient(listOf(NeonMagentaBright, NeonPurpleDeep))
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Default.MusicNote,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary
+                            tint = Color.White
                         )
                     }
 
@@ -715,13 +796,14 @@ fun FloatingAudioPlayer(
                             text = mediaItem.title,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Bold,
+                            color = velo.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
                             text = "Now Playing • Audio",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = velo.accentPrimary
                         )
                     }
                 }
@@ -742,7 +824,7 @@ fun FloatingAudioPlayer(
                         Icon(
                             imageVector = if (isPlaying) Icons.Default.PauseCircleFilled else Icons.Default.PlayCircleFilled,
                             contentDescription = "Play or pause",
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = velo.accentPrimary,
                             modifier = Modifier.size(36.dp)
                         )
                     }
@@ -754,7 +836,7 @@ fun FloatingAudioPlayer(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close audio player",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = velo.textSecondary
                         )
                     }
                 }
@@ -772,6 +854,11 @@ fun FloatingAudioPlayer(
                     currentPosition = seekTo
                     isDraggingSlider = false
                 },
+                colors = SliderDefaults.colors(
+                    thumbColor = velo.accentPrimary,
+                    activeTrackColor = velo.accentPrimary,
+                    inactiveTrackColor = velo.elevated
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp)
@@ -784,12 +871,12 @@ fun FloatingAudioPlayer(
                 Text(
                     text = formatMillisDuration(currentPosition),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = velo.textSecondary
                 )
                 Text(
                     text = formatMillisDuration(totalDuration),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = velo.textSecondary
                 )
             }
         }

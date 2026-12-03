@@ -7,10 +7,17 @@ import com.example.service.DownloadService
 import kotlinx.coroutines.flow.Flow
 
 class DownloadRepository(private val context: Context) {
+    private val prefs = context.getSharedPreferences("velo_prefs", Context.MODE_PRIVATE)
     private val database = AppDatabase.getDatabase(context)
     private val downloadDao = database.downloadDao()
 
     val allDownloads: Flow<List<DownloadEntity>> = downloadDao.getAllDownloads()
+
+    fun getIsDarkTheme(): Boolean = prefs.getBoolean("is_dark_theme", true)
+
+    fun setIsDarkTheme(isDark: Boolean) {
+        prefs.edit().putBoolean("is_dark_theme", isDark).apply()
+    }
 
     fun getDownloadById(id: Int): Flow<DownloadEntity?> = downloadDao.getDownloadById(id)
 
@@ -49,6 +56,15 @@ class DownloadRepository(private val context: Context) {
 
     suspend fun updateSupportsResume(id: Int, supportsResume: Boolean) {
         downloadDao.updateSupportsResume(id, supportsResume)
+    }
+
+    suspend fun updateStreamUrls(
+        id: Int,
+        downloadUrl: String,
+        audioStreamUrl: String,
+        requestUserAgent: String
+    ) {
+        downloadDao.updateStreamUrls(id, downloadUrl, audioStreamUrl, requestUserAgent)
     }
 
     suspend fun delete(download: DownloadEntity) {

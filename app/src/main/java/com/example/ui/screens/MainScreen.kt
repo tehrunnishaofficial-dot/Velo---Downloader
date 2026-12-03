@@ -2,16 +2,15 @@ package com.example.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -21,7 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -29,7 +29,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.ui.components.BrandPlayOrbitLogo
 import com.example.ui.components.FormatSelectionBottomSheet
+import com.example.ui.components.ObsidianNeonWavesBackground
+import com.example.ui.theme.LocalVeloColors
+import com.example.ui.theme.NeonMagentaBright
+import com.example.ui.theme.NeonPurpleDeep
+import com.example.ui.theme.NeonVioletBorder
+import com.example.ui.theme.NeonVioletBright
 import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
 import kotlinx.coroutines.delay
@@ -42,16 +50,16 @@ sealed class AppTab(
 ) {
     object Home : AppTab("home", "Home", Icons.Filled.Home, Icons.Outlined.Home)
     object Music : AppTab("music", "Music", Icons.Filled.MusicNote, Icons.Outlined.MusicNote)
-    object MyFiles : AppTab("my_files", "My Files", Icons.Filled.FileDownload, Icons.Outlined.FileDownload)
+    object MyFiles : AppTab("my_files", "File", Icons.Filled.Download, Icons.Outlined.Download)
     object Me : AppTab("me", "Me", Icons.Filled.Person, Icons.Outlined.Person)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
     viewModel: DownloadViewModel,
     modifier: Modifier = Modifier
 ) {
+    val velo = LocalVeloColors.current
     val context = LocalContext.current
     var selectedTab by remember { mutableStateOf<AppTab>(AppTab.Home) }
     val isBottomSheetVisible by viewModel.isBottomSheetVisible.collectAsState()
@@ -66,24 +74,19 @@ fun MainScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) {
-        // Permissions handled cleanly in PermissionHelper checks across screens
-    }
+    ) { }
 
-    // If an external intent is received, bypass splash immediately
     LaunchedEffect(sharedUrl, isBottomSheetVisible) {
         if (sharedUrl != null || isBottomSheetVisible) {
             showSplash = false
         }
     }
 
-    // Splash timeout of 1.5 seconds for cold start
     LaunchedEffect(Unit) {
-        delay(1500)
+        delay(1000)
         showSplash = false
     }
 
-    // Request storage & notification runtime permissions right after splash dismisses
     LaunchedEffect(showSplash) {
         if (!showSplash && !permissionRequestedOnLaunch) {
             permissionRequestedOnLaunch = true
@@ -97,63 +100,17 @@ fun MainScreen(
     if (showSplash) {
         SplashScreen()
     } else {
-        Scaffold(
-            modifier = modifier.fillMaxSize(),
-            contentWindowInsets = WindowInsets.safeDrawing,
-            bottomBar = {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 8.dp,
-                    modifier = Modifier.testTag("bottom_nav_bar")
-                ) {
-                    val tabs = listOf(
-                        AppTab.Home,
-                        AppTab.Music,
-                        AppTab.MyFiles,
-                        AppTab.Me
-                    )
-                    tabs.forEach { tab ->
-                        val isSelected = selectedTab == tab
-                        NavigationBarItem(
-                            selected = isSelected,
-                            onClick = { selectedTab = tab },
-                            icon = {
-                                if (tab == AppTab.MyFiles && activeDownloadCount > 0) {
-                                    BadgedBox(
-                                        badge = {
-                                            Badge {
-                                                Text("$activeDownloadCount")
-                                            }
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
-                                            contentDescription = tab.title
-                                        )
-                                    }
-                                } else {
-                                    Icon(
-                                        imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
-                                        contentDescription = tab.title
-                                    )
-                                }
-                            },
-                            label = {
-                                Text(
-                                    text = tab.title,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                )
-                            },
-                            modifier = Modifier.testTag("nav_item_${tab.route}")
-                        )
-                    }
-                }
-            }
-        ) { innerPadding ->
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(velo.background)
+        ) {
+            val bottomContentPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 88.dp
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
+                    .padding(bottom = bottomContentPadding)
             ) {
                 when (selectedTab) {
                     AppTab.Home -> {
@@ -183,6 +140,16 @@ fun MainScreen(
                     }
                 }
             }
+
+            NeonFloatingBottomBar(
+                selectedTab = selectedTab,
+                activeDownloadCount = activeDownloadCount,
+                onSelectTab = { selectedTab = it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
         }
     }
 
@@ -198,186 +165,217 @@ fun MainScreen(
 }
 
 @Composable
-fun SplashScreen() {
-    var loadingProgress by remember { mutableStateOf(0f) }
-
-    val infiniteTransition = rememberInfiniteTransition(label = "disc_spin")
-    val rotationAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1500, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "spin_angle"
+private fun NeonFloatingBottomBar(
+    selectedTab: AppTab,
+    activeDownloadCount: Int,
+    onSelectTab: (AppTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val velo = LocalVeloColors.current
+    val tabs = listOf(
+        AppTab.Home,
+        AppTab.Music,
+        AppTab.MyFiles,
+        AppTab.Me
     )
 
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(68.dp)
+            .shadow(
+                elevation = if (velo.isDark) 20.dp else 14.dp,
+                shape = RoundedCornerShape(34.dp),
+                ambientColor = NeonVioletBright.copy(alpha = if (velo.isDark) 0.55f else 0.25f),
+                spotColor = NeonMagentaBright.copy(alpha = if (velo.isDark) 0.55f else 0.25f)
+            )
+            .clip(RoundedCornerShape(34.dp))
+            .background(velo.surface.copy(alpha = 0.96f))
+            .border(
+                width = 1.2.dp,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        NeonMagentaBright.copy(alpha = if (velo.isDark) 0.7f else 0.45f),
+                        velo.border.copy(alpha = 0.6f),
+                        NeonPurpleDeep.copy(alpha = if (velo.isDark) 0.7f else 0.45f)
+                    )
+                ),
+                shape = RoundedCornerShape(34.dp)
+            )
+            .padding(4.dp)
+            .testTag("bottom_nav_bar")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            tabs.forEach { tab ->
+                val isSelected = selectedTab == tab
+                val scale by animateFloatAsState(
+                    targetValue = if (isSelected) 1.0f else 0.95f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    label = "tab_scale_${tab.route}"
+                )
+                val contentColor by animateColorAsState(
+                    targetValue = if (isSelected) Color.White else velo.textSecondary,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "tab_color_${tab.route}"
+                )
+
+                val itemModifier = if (isSelected) {
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .scale(scale)
+                        .shadow(
+                            elevation = 12.dp,
+                            shape = RoundedCornerShape(30.dp),
+                            ambientColor = NeonMagentaBright.copy(alpha = 0.7f),
+                            spotColor = NeonMagentaBright.copy(alpha = 0.7f)
+                        )
+                        .clip(RoundedCornerShape(30.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    NeonMagentaBright,
+                                    NeonVioletBright,
+                                    NeonPurpleDeep
+                                )
+                            )
+                        )
+                        .border(
+                            width = 0.8.dp,
+                            color = Color.White.copy(alpha = 0.3f),
+                            shape = RoundedCornerShape(30.dp)
+                        )
+                } else {
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .scale(scale)
+                        .clip(RoundedCornerShape(30.dp))
+                }
+
+                Box(
+                    modifier = itemModifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = ripple(color = NeonMagentaBright),
+                            onClick = { onSelectTab(tab) }
+                        )
+                        .testTag("nav_item_${tab.route}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        if (tab == AppTab.MyFiles && activeDownloadCount > 0) {
+                            BadgedBox(
+                                badge = {
+                                    Badge(
+                                        containerColor = NeonMagentaBright,
+                                        contentColor = Color.White
+                                    ) {
+                                        Text("$activeDownloadCount")
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
+                                    contentDescription = tab.title,
+                                    tint = contentColor,
+                                    modifier = Modifier.size(23.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
+                                contentDescription = tab.title,
+                                tint = contentColor,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = tab.title,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = contentColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SplashScreen() {
+    val velo = LocalVeloColors.current
+    var loadingProgress by remember { mutableStateOf(0f) }
+
     LaunchedEffect(Unit) {
-        val steps = 30
+        val steps = 20
         for (i in 1..steps) {
             delay(35)
             loadingProgress = i.toFloat() / steps.toFloat()
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.White)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Spacer(modifier = Modifier.height(24.dp))
-
-        Box(
-            modifier = Modifier.size(300.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(width = 160.dp, height = 260.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color(0xFFFFF0F2))
-                    .border(5.dp, Color(0xFF263238), RoundedCornerShape(24.dp))
-            ) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 72.dp)
-                        .size(width = 124.dp, height = 30.dp)
-                        .clip(RoundedCornerShape(15.dp))
-                        .background(Color.White)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = null,
-                        tint = Color(0xFFE57373),
-                        modifier = Modifier
-                            .size(16.dp)
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 6.dp)
-                    )
-                }
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 36.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White)
-                            .border(1.dp, Color(0xFFECEFF1), RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "Velo",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color(0xFF0084FF)
-                            )
-                            Icon(
-                                imageVector = Icons.Default.ArrowDownward,
-                                contentDescription = null,
-                                tint = Color(0xFF0084FF),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
+    Box(modifier = Modifier.fillMaxSize()) {
+        ObsidianNeonWavesBackground()
 
         Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 48.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 40.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
+            BrandPlayOrbitLogo(modifier = Modifier.size(104.dp))
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Text(
+                text = "Link to Video",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = velo.textPrimary
+            )
+            Text(
+                text = "Downloader",
+                style = MaterialTheme.typography.titleMedium,
+                color = velo.textSecondary
+            )
+
+            Spacer(modifier = Modifier.height(32.dp))
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(28.dp)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(velo.textPrimary.copy(alpha = 0.12f))
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(Color(0xFFECEFF1))
-                        .align(Alignment.CenterStart)
-                )
-
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(loadingProgress)
-                        .height(6.dp)
+                        .fillMaxHeight()
                         .clip(RoundedCornerShape(3.dp))
                         .background(
                             Brush.horizontalGradient(
-                                colors = listOf(Color(0xFF90CAF9), Color(0xFF0084FF))
+                                colors = listOf(NeonVioletBright, NeonMagentaBright)
                             )
                         )
-                        .align(Alignment.CenterStart)
-                )
-
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(20.dp)
-                        .rotate(rotationAngle)
-                        .background(Color(0xFF263238), CircleShape)
-                        .border(1.dp, Color.White, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .background(Color(0xFF0084FF), CircleShape)
-                    )
-                }
-            }
-
-            Text(
-                text = "Starting up...",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.Gray,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-
-        Row(
-            modifier = Modifier.padding(bottom = 28.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFF0084FF)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ArrowDownward,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
                 )
             }
-
-            Text(
-                text = "Velo",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Black,
-                color = Color(0xFF212121)
-            )
         }
     }
 }

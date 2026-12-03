@@ -47,6 +47,9 @@ interface DownloadDao {
     @Query("UPDATE downloads SET supportsResume = :supportsResume WHERE id = :id")
     suspend fun updateSupportsResume(id: Int, supportsResume: Boolean)
 
+    @Query("UPDATE downloads SET downloadUrl = :downloadUrl, audioStreamUrl = :audioStreamUrl, requestUserAgent = :requestUserAgent, errorMessage = '' WHERE id = :id")
+    suspend fun updateStreamUrls(id: Int, downloadUrl: String, audioStreamUrl: String, requestUserAgent: String)
+
     @Delete
     suspend fun deleteDownload(download: DownloadEntity)
 

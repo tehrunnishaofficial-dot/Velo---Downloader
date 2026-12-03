@@ -54,6 +54,12 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
     private val _videoFeed = MutableStateFlow<List<FeedItem>>(emptyList())
     val videoFeed: StateFlow<List<FeedItem>> = _videoFeed.asStateFlow()
 
+    private val _isSearchingVideos = MutableStateFlow(false)
+    val isSearchingVideos: StateFlow<Boolean> = _isSearchingVideos.asStateFlow()
+
+    private val _videoSearchError = MutableStateFlow<String?>(null)
+    val videoSearchError: StateFlow<String?> = _videoSearchError.asStateFlow()
+
     private val _shortsFeed = MutableStateFlow<List<FeedItem>>(emptyList())
     val shortsFeed: StateFlow<List<FeedItem>> = _shortsFeed.asStateFlow()
 
@@ -62,6 +68,14 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
 
     private val _currentWebUrl = MutableStateFlow("https://m.youtube.com")
     val currentWebUrl: StateFlow<String> = _currentWebUrl.asStateFlow()
+
+    private val _isDarkTheme = MutableStateFlow(repository.getIsDarkTheme())
+    val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
+
+    fun setDarkTheme(isDark: Boolean) {
+        _isDarkTheme.value = isDark
+        repository.setIsDarkTheme(isDark)
+    }
 
     fun handleSharedUrl(sharedText: String) {
         val extractedUrl = VideoStreamExtractor.normalizeUrl(sharedText)
@@ -131,12 +145,16 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
                 if (!exists()) mkdirs()
             }
             val workingFile = File(workDir, "${safeTitle}_${System.currentTimeMillis()}.$ext")
+            val source = metadata?.sourceUrl ?: lastAnalyzedUrl
+            val isShortItem = (metadata?.isShort == true || VideoStreamExtractor.isShortUrl(source)) &&
+                formatOption.fileType == "Video"
 
             val entity = DownloadEntity(
                 title = title,
-                sourceUrl = metadata?.sourceUrl ?: lastAnalyzedUrl,
+                sourceUrl = source,
                 downloadUrl = formatOption.downloadUrl,
                 audioStreamUrl = formatOption.audioStreamUrl,
+                requestUserAgent = formatOption.requestUserAgent,
                 filePath = workingFile.absolutePath,
                 galleryUri = "",
                 mimeType = formatOption.mimeType,
@@ -147,6 +165,7 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
                 status = "QUEUED",
                 errorMessage = "",
                 supportsResume = true,
+                isShort = isShortItem,
                 formatLabel = formatOption.label,
                 thumbnailUrl = metadata?.thumbnailUrl ?: "",
                 mediaType = formatOption.fileType,
@@ -201,8 +220,39 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
         }
     }
 
-    fun searchRealTimeYouTube(query: String) {
-        // Filtering or search hook if needed
+    fun searchRealTimeYouTube(query: String, shortsOnly: Boolean = false) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            _videoFeed.value = emptyList()
+            _videoSearchError.value = null
+            return
+        }
+        viewModelScope.launch {
+            _isSearchingVideos.value = true
+            _videoSearchError.value = null
+            val found = VideoStreamExtractor.searchVideos(trimmed, shortsOnly)
+            _videoFeed.value = found.map { r ->
+                FeedItem(
+                    id = r.id,
+                    title = r.title,
+                    channel = r.channel,
+                    duration = r.duration,
+                    views = r.views,
+                    thumbnailUrl = r.thumbnailUrl,
+                    mediaUrl = r.mediaUrl,
+                    isShort = r.isShort
+                )
+            }
+            if (found.isEmpty()) {
+                _videoSearchError.value = "No videos found for \"$trimmed\". You can also paste any direct video link above."
+            }
+            _isSearchingVideos.value = false
+        }
+    }
+
+    fun clearVideoSearch() {
+        _videoFeed.value = emptyList()
+        _videoSearchError.value = null
     }
 
     fun searchRealTimeMusic(query: String) {

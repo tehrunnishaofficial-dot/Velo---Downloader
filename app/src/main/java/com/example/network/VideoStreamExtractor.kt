@@ -13,19 +13,21 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
 data class MediaFormatOption(
     val label: String,
     val fileType: String,      // "Video" or "Audio"
-    val ext: String,           // "mp4", "m4a", "mp3", "webm"
+    val ext: String,           // "mp4", "m4a", "mp3", "webm", etc.
     val sizeLabel: String,
     val sizeBytes: Long,
     val downloadUrl: String,
-    val audioStreamUrl: String = "", // Non-empty when adaptive video needs audio track muxing
+    val audioStreamUrl: String = "",
     val mimeType: String = "video/mp4",
-    val isCombined: Boolean = true
+    val isCombined: Boolean = true,
+    val requestUserAgent: String = ""
 )
 
 data class ParsedVideoMetadata(
@@ -34,7 +36,19 @@ data class ParsedVideoMetadata(
     val thumbnailUrl: String,
     val mediaType: String,
     val sourceUrl: String,
+    val isShort: Boolean = false,
     val formats: List<MediaFormatOption>
+)
+
+data class VideoSearchResult(
+    val id: String,
+    val title: String,
+    val channel: String,
+    val duration: String,
+    val views: String,
+    val thumbnailUrl: String,
+    val mediaUrl: String,
+    val isShort: Boolean = false
 )
 
 sealed class ExtractionResult {
@@ -44,10 +58,17 @@ sealed class ExtractionResult {
 
 object VideoStreamExtractor {
 
-    private const val DESKTOP_UA =
+    const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    private const val MOBILE_UA =
+    const val MOBILE_UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+    private const val ANDROID_VR_UA =
+        "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    private const val IOS_UA =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)"
+    private const val ANDROID_UA =
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -56,75 +77,157 @@ object VideoStreamExtractor {
         .followSslRedirects(true)
         .build()
 
+    fun resolveUserAgentForUrl(url: String, preferredUa: String = ""): String {
+        if (preferredUa.isNotBlank()) return preferredUa
+        if (url.contains("googlevideo.com", ignoreCase = true)) {
+            return when {
+                url.contains("c=ANDROID_VR") -> ANDROID_VR_UA
+                url.contains("c=IOS") -> IOS_UA
+                url.contains("c=ANDROID") -> ANDROID_UA
+                else -> DESKTOP_UA
+            }
+        }
+        return MOBILE_UA
+    }
+
+    fun isShortUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("/shorts/") ||
+            lower.contains("/reel/") ||
+            lower.contains("/reels/") ||
+            lower.contains("tiktok.com/") ||
+            lower.contains("youtube.com/shorts")
+    }
+
     suspend fun extract(rawInput: String): ExtractionResult = withContext(Dispatchers.IO) {
         val cleanUrl = normalizeUrl(rawInput)
             ?: return@withContext ExtractionResult.Error("Please enter a valid http:// or https:// video or audio link.")
 
+        val detectedShort = isShortUrl(cleanUrl)
+
         try {
-            // 1. Check if the URL is a YouTube link
+            // 1. Check if the URL is a YouTube link (including Shorts)
             val ytVideoId = extractYoutubeVideoId(cleanUrl)
             if (ytVideoId != null) {
-                val ytResult = extractYouTubeStreams(ytVideoId, cleanUrl)
+                val ytResult = extractYouTubeStreams(ytVideoId, cleanUrl, detectedShort)
                 if (ytResult != null && ytResult.formats.isNotEmpty()) {
                     return@withContext ExtractionResult.Success(ytResult)
                 }
                 return@withContext ExtractionResult.Error(
-                    "Could not extract streams for this YouTube video. It may be private, age-restricted, or temporarily blocked on this network."
+                    "Could not extract playable streams for this YouTube video (all mirrors blocked or restricted). Please try again or try another link."
                 )
             }
 
-            // 2. Probe URL directly via HEAD / Range to check if it's already a direct video/audio file
-            val directProbe = probeMediaUrl(cleanUrl)
-            if (directProbe != null && isDirectMediaMime(directProbe.mimeType, cleanUrl)) {
-                val isAudio = directProbe.mimeType.startsWith("audio/") ||
-                    cleanUrl.substringBefore("?").lowercase().let {
-                        it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") || it.endsWith(".aac") || it.endsWith(".ogg")
-                    }
-                val ext = resolveExtension(directProbe.mimeType, cleanUrl, isAudio)
-                val title = directProbe.fileName?.takeIf { it.isNotBlank() }
-                    ?: extractTitleFromUrl(cleanUrl)
-                val sizeLabel = MediaMuxerHelper.formatByteSize(directProbe.contentLength)
-                val option = MediaFormatOption(
-                    label = if (isAudio) "Original Audio (${ext.uppercase()})" else "Original Video (${ext.uppercase()})",
-                    fileType = if (isAudio) "Audio" else "Video",
-                    ext = ext,
-                    sizeLabel = sizeLabel,
-                    sizeBytes = directProbe.contentLength,
-                    downloadUrl = directProbe.finalUrl,
-                    mimeType = directProbe.mimeType,
-                    isCombined = true
-                )
+            // 2. Probe URL directly (HEAD -> Range: bytes=0-0 -> GET header peek)
+            val directProbe = probeMediaUrl(cleanUrl, MOBILE_UA)
+            if (directProbe != null && isDirectDownloadableMedia(directProbe.mimeType, directProbe.finalUrl)) {
                 return@withContext ExtractionResult.Success(
-                    ParsedVideoMetadata(
-                        title = title,
-                        duration = "--:--",
-                        thumbnailUrl = "",
-                        mediaType = option.fileType,
+                    buildNativeFormatMetadata(
                         sourceUrl = cleanUrl,
-                        formats = listOf(option)
+                        downloadUrl = directProbe.finalUrl,
+                        mimeType = directProbe.mimeType,
+                        contentLength = directProbe.contentLength,
+                        fileName = directProbe.fileName,
+                        isShort = detectedShort,
+                        userAgent = MOBILE_UA
                     )
                 )
             }
 
             // 3. Try scraping webpage HTML / OpenGraph / embedded JSON video URLs
-            val scrapedResult = scrapeWebPageMedia(cleanUrl)
+            val scrapedResult = scrapeWebPageMedia(cleanUrl, detectedShort)
             if (scrapedResult != null && scrapedResult.formats.isNotEmpty()) {
                 return@withContext ExtractionResult.Success(scrapedResult)
             }
 
             // 4. Try Cobalt API instances for social video URLs (Instagram, TikTok, X, FB, Reddit, Vimeo, etc.)
-            val cobaltResult = queryCobaltInstances(cleanUrl)
+            val cobaltResult = queryCobaltInstances(cleanUrl, detectedShort)
             if (cobaltResult != null && cobaltResult.formats.isNotEmpty()) {
                 return@withContext ExtractionResult.Success(cobaltResult)
             }
 
+            // 5. Native-Link Fallback: If formats weren't listed cleanly, allow direct download in the link's own format
+            //    whenever the link is not strictly an HTML page (or carries a media extension / octet-stream)
+            if (directProbe != null && !directProbe.mimeType.startsWith("text/html") && !directProbe.mimeType.contains("xhtml")) {
+                return@withContext ExtractionResult.Success(
+                    buildNativeFormatMetadata(
+                        sourceUrl = cleanUrl,
+                        downloadUrl = directProbe.finalUrl,
+                        mimeType = directProbe.mimeType,
+                        contentLength = directProbe.contentLength,
+                        fileName = directProbe.fileName,
+                        isShort = detectedShort,
+                        userAgent = MOBILE_UA
+                    )
+                )
+            }
+
+            if (hasExplicitMediaExtension(cleanUrl)) {
+                val inferredMime = normalizeMimeType("", cleanUrl)
+                return@withContext ExtractionResult.Success(
+                    buildNativeFormatMetadata(
+                        sourceUrl = cleanUrl,
+                        downloadUrl = cleanUrl,
+                        mimeType = inferredMime,
+                        contentLength = directProbe?.contentLength ?: -1L,
+                        fileName = null,
+                        isShort = detectedShort,
+                        userAgent = MOBILE_UA
+                    )
+                )
+            }
+
             ExtractionResult.Error(
-                "No downloadable video or audio stream was found at this link. Some platforms require login or use DRM protection."
+                "No downloadable video or audio stream was found at this webpage. Paste a direct video/audio link or supported video URL."
             )
         } catch (e: Exception) {
             e.printStackTrace()
             ExtractionResult.Error("Failed to analyze link: ${e.message ?: "Network error"}")
         }
+    }
+
+    private fun buildNativeFormatMetadata(
+        sourceUrl: String,
+        downloadUrl: String,
+        mimeType: String,
+        contentLength: Long,
+        fileName: String?,
+        isShort: Boolean,
+        userAgent: String
+    ): ParsedVideoMetadata {
+        val isAudio = mimeType.startsWith("audio/") ||
+            downloadUrl.substringBefore("?").lowercase().let {
+                it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") ||
+                    it.endsWith(".aac") || it.endsWith(".ogg") || it.endsWith(".flac")
+            }
+        val ext = resolveExtension(mimeType, downloadUrl, isAudio)
+        val title = fileName?.substringBeforeLast(".")?.takeIf { it.isNotBlank() }
+            ?: extractTitleFromUrl(downloadUrl)
+        val sizeLabel = if (contentLength > 0L) {
+            MediaMuxerHelper.formatByteSize(contentLength)
+        } else {
+            "Original Link Size"
+        }
+        val option = MediaFormatOption(
+            label = if (isAudio) "Original Audio (${ext.uppercase()})" else "Original Video (${ext.uppercase()})",
+            fileType = if (isAudio) "Audio" else "Video",
+            ext = ext,
+            sizeLabel = sizeLabel,
+            sizeBytes = contentLength,
+            downloadUrl = downloadUrl,
+            mimeType = normalizeMimeType(mimeType, downloadUrl),
+            isCombined = true,
+            requestUserAgent = userAgent
+        )
+        return ParsedVideoMetadata(
+            title = title,
+            duration = "--:--",
+            thumbnailUrl = "",
+            mediaType = option.fileType,
+            sourceUrl = sourceUrl,
+            isShort = isShort,
+            formats = listOf(option)
+        )
     }
 
     fun normalizeUrl(raw: String): String? {
@@ -156,7 +259,150 @@ object VideoStreamExtractor {
     }
 
     // =========================================================================
-    // YOUTUBE INNERTUBE & PIPED REAL STREAM EXTRACTION
+    // REAL YOUTUBE VIDEO & SHORTS SEARCH (INNERTUBE WEB + PIPED FALLBACK)
+    // =========================================================================
+
+    suspend fun searchVideos(query: String, shortsOnly: Boolean = false): List<VideoSearchResult> = withContext(Dispatchers.IO) {
+        val cleanQuery = if (shortsOnly && !query.contains("shorts", ignoreCase = true)) {
+            "${query.trim()} #shorts"
+        } else {
+            query.trim()
+        }
+        if (cleanQuery.isBlank()) return@withContext emptyList()
+
+        val pipedResults = searchPipedInstances(cleanQuery, shortsOnly)
+        if (pipedResults.isNotEmpty()) {
+            return@withContext pipedResults
+        }
+
+        val webResults = searchYoutubeInnertube(cleanQuery, shortsOnly)
+        if (webResults.isNotEmpty()) {
+            return@withContext webResults
+        }
+
+        emptyList()
+    }
+
+    private fun searchPipedInstances(query: String, shortsOnly: Boolean): List<VideoSearchResult> {
+        val instances = listOf(
+            "https://pipedapi.kavin.rocks",
+            "https://pipedapi.adminforge.de",
+            "https://api.piped.private.coffee"
+        )
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        for (base in instances) {
+            try {
+                val req = Request.Builder()
+                    .url("$base/search?q=$encoded&filter=videos")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                val resp = client.newCall(req).execute()
+                val body = resp.body?.string()
+                resp.close()
+                if (!resp.isSuccessful || body.isNullOrBlank()) continue
+
+                val json = JSONObject(body)
+                val items = json.optJSONArray("items") ?: continue
+                val results = mutableListOf<VideoSearchResult>()
+                for (i in 0 until items.length()) {
+                    val obj = items.optJSONObject(i) ?: continue
+                    val itemUrl = obj.optString("url", "")
+                    if (itemUrl.isBlank()) continue
+                    val isShort = obj.optBoolean("isShort", false) || itemUrl.contains("/shorts/")
+                    val durationSec = obj.optLong("duration", 0L)
+                    if (shortsOnly && !isShort && durationSec > 65L) continue
+
+                    val fullUrl = if (itemUrl.startsWith("http")) itemUrl else "https://www.youtube.com$itemUrl"
+                    val videoId = extractYoutubeVideoId(fullUrl) ?: continue
+                    val title = obj.optString("title", "Video")
+                    val channel = obj.optString("uploaderName", "YouTube")
+                    val thumb = obj.optString("thumbnail", "https://img.youtube.com/vi/$videoId/hqdefault.jpg")
+                    val viewsCount = obj.optLong("views", -1L)
+                    val viewsText = if (viewsCount >= 0) formatViewCount(viewsCount) else ""
+
+                    results.add(
+                        VideoSearchResult(
+                            id = videoId,
+                            title = title,
+                            channel = channel,
+                            duration = formatDurationSeconds(durationSec),
+                            views = viewsText,
+                            thumbnailUrl = thumb,
+                            mediaUrl = if (isShort) "https://www.youtube.com/shorts/$videoId" else "https://www.youtube.com/watch?v=$videoId",
+                            isShort = isShort
+                        )
+                    )
+                    if (results.size >= 15) break
+                }
+                if (results.isNotEmpty()) return results
+            } catch (_: Exception) {
+            }
+        }
+        return emptyList()
+    }
+
+    private fun searchYoutubeInnertube(query: String, shortsOnly: Boolean): List<VideoSearchResult> {
+        return try {
+            val payload = JSONObject().apply {
+                put("query", query)
+                put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", "WEB")
+                            put("clientVersion", "2.20250101.00.00")
+                            put("hl", "en")
+                            put("gl", "US")
+                        }
+                    )
+                )
+            }
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+                .header("User-Agent", DESKTOP_UA)
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            val resp = client.newCall(req).execute()
+            val body = resp.body?.string()
+            resp.close()
+            if (!resp.isSuccessful || body.isNullOrBlank()) return emptyList()
+
+            val results = mutableListOf<VideoSearchResult>()
+            val seen = mutableSetOf<String>()
+            val pattern = Pattern.compile(
+                "\"videoId\":\"([a-zA-Z0-9_-]{11})\".*?\"title\":\\{\"runs\":\\[\\{\"text\":\"([^\"]+)\"",
+                Pattern.DOTALL
+            )
+            val matcher = pattern.matcher(body)
+            while (matcher.find() && results.size < 12) {
+                val vid = matcher.group(1) ?: continue
+                if (!seen.add(vid)) continue
+                val title = unescapeUrl(matcher.group(2) ?: "YouTube Video")
+                val isShort = shortsOnly || title.contains("#shorts", ignoreCase = true)
+                results.add(
+                    VideoSearchResult(
+                        id = vid,
+                        title = title,
+                        channel = "YouTube",
+                        duration = if (isShort) "Short" else "--:--",
+                        views = "",
+                        thumbnailUrl = "https://img.youtube.com/vi/$vid/hqdefault.jpg",
+                        mediaUrl = if (isShort) "https://www.youtube.com/shorts/$vid" else "https://www.youtube.com/watch?v=$vid",
+                        isShort = isShort
+                    )
+                )
+            }
+            results
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    // =========================================================================
+    // YOUTUBE INNERTUBE, PIPED, INVIDIOUS & COBALT STREAM EXTRACTION
     // =========================================================================
 
     private data class InnertubeClientConfig(
@@ -171,13 +417,19 @@ object VideoStreamExtractor {
         val androidSdkVersion: Int? = null
     )
 
-    private suspend fun extractYouTubeStreams(videoId: String, originalUrl: String): ParsedVideoMetadata? {
+    private suspend fun extractYouTubeStreams(
+        videoId: String,
+        originalUrl: String,
+        detectedShort: Boolean
+    ): ParsedVideoMetadata? {
+        // Prefer ANDROID_VR first, then TVHTML5_SIMPLY_EMBEDDED_PLAYER, then IOS, then ANDROID.
+        // Crucially: verify returned stream URLs are NOT HTTP 403 before accepting!
         val clients = listOf(
             InnertubeClientConfig(
                 clientName = "ANDROID_VR",
                 clientVersion = "1.61.48",
                 clientIdHeader = "28",
-                userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                userAgent = ANDROID_VR_UA,
                 deviceMake = "Oculus",
                 deviceModel = "Quest 3",
                 osName = "Android",
@@ -185,10 +437,16 @@ object VideoStreamExtractor {
                 androidSdkVersion = 32
             ),
             InnertubeClientConfig(
+                clientName = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                clientVersion = "2.0",
+                clientIdHeader = "85",
+                userAgent = "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 Chrome/94.0.4606.31 TV Safari/537.36"
+            ),
+            InnertubeClientConfig(
                 clientName = "IOS",
                 clientVersion = "20.10.4",
                 clientIdHeader = "5",
-                userAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+                userAgent = IOS_UA,
                 deviceMake = "Apple",
                 deviceModel = "iPhone16,2",
                 osName = "iPhone",
@@ -198,7 +456,7 @@ object VideoStreamExtractor {
                 clientName = "ANDROID",
                 clientVersion = "20.10.38",
                 clientIdHeader = "3",
-                userAgent = "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
+                userAgent = ANDROID_UA,
                 deviceMake = "Google",
                 deviceModel = "Pixel 8",
                 osName = "Android",
@@ -208,25 +466,55 @@ object VideoStreamExtractor {
         )
 
         for (cfg in clients) {
-            val parsed = queryInnertubePlayer(videoId, originalUrl, cfg)
+            val parsed = queryInnertubePlayer(videoId, originalUrl, cfg, detectedShort)
             if (parsed != null && parsed.formats.isNotEmpty()) {
                 return parsed
             }
         }
 
-        // Fallback to Piped public instances if Innertube is blocked
-        val piped = queryPipedInstances(videoId, originalUrl)
+        // Fallback 1: Piped public instances (proxied playable streams without googlevideo 403!)
+        val piped = queryPipedInstances(videoId, originalUrl, detectedShort)
         if (piped != null && piped.formats.isNotEmpty()) {
             return piped
+        }
+
+        // Fallback 2: Invidious public instances (proxied & direct streams)
+        val invidious = queryInvidiousInstances(videoId, originalUrl, detectedShort)
+        if (invidious != null && invidious.formats.isNotEmpty()) {
+            return invidious
+        }
+
+        // Fallback 3: Cobalt API instances
+        val cobalt = queryCobaltInstances(originalUrl, detectedShort)
+        if (cobalt != null && cobalt.formats.isNotEmpty()) {
+            return cobalt
         }
 
         return null
     }
 
+    private fun verifyStreamPlayable(url: String, userAgent: String): Boolean {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Range", "bytes=0-63")
+                .header("Accept", "*/*")
+                .build()
+            val resp = client.newCall(req).execute()
+            val ok = resp.code == 206 || resp.isSuccessful
+            resp.close()
+            ok
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private suspend fun queryInnertubePlayer(
         videoId: String,
         originalUrl: String,
-        cfg: InnertubeClientConfig
+        cfg: InnertubeClientConfig,
+        detectedShort: Boolean
     ): ParsedVideoMetadata? {
         return try {
             val clientObj = JSONObject().apply {
@@ -269,6 +557,7 @@ object VideoStreamExtractor {
                 ?: fetchYoutubeOEmbedTitle(originalUrl).first.ifBlank { "YouTube Video ($videoId)" }
             val lengthSec = videoDetails?.optString("lengthSeconds")?.toLongOrNull() ?: 0L
             val durationStr = formatDurationSeconds(lengthSec)
+            val isShort = detectedShort || (lengthSec in 1L..60L && title.contains("#short", ignoreCase = true))
 
             val thumbnails = videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
             val thumbUrl = if (thumbnails != null && thumbnails.length() > 0) {
@@ -326,22 +615,27 @@ object VideoStreamExtractor {
             val combinedStreams = parseArray(streamingData.optJSONArray("formats"), combined = true)
             val adaptiveStreams = parseArray(streamingData.optJSONArray("adaptiveFormats"), combined = false)
 
-            // Probe streams whose contentLength was 0 to get real bytes via HEAD
+            // Verify at least one stream URL actually allows Range download (catches HTTP 403 immediately!)
+            val testStreamUrl = combinedStreams.firstOrNull()?.url ?: adaptiveStreams.firstOrNull()?.url
+            if (testStreamUrl == null || !verifyStreamPlayable(testStreamUrl, cfg.userAgent)) {
+                return null
+            }
+
             val allAudioMp4 = adaptiveStreams
                 .filter { !it.hasVideo && it.hasAudio && it.mimeType.contains("audio/mp4", ignoreCase = true) }
                 .sortedByDescending { it.bitrate }
             val bestM4a = allAudioMp4.firstOrNull()
             val bestM4aSize = if (bestM4a != null) {
-                if (bestM4a.contentLength > 0) bestM4a.contentLength else (probeMediaUrl(bestM4a.url)?.contentLength ?: 0L)
+                if (bestM4a.contentLength > 0) bestM4a.contentLength else (probeMediaUrl(bestM4a.url, cfg.userAgent)?.contentLength ?: 0L)
             } else 0L
 
             val options = mutableListOf<MediaFormatOption>()
             val seenVideoQualities = mutableSetOf<String>()
 
-            // 1. Add direct combined MP4 streams (already have video + audio, fastest & zero-mux)
+            // 1. Combined MP4 streams
             for (s in combinedStreams.sortedByDescending { it.height }) {
                 val qLabel = s.qualityLabel.ifBlank { "${s.height}p" }
-                val bytes = if (s.contentLength > 0) s.contentLength else (probeMediaUrl(s.url)?.contentLength ?: 0L)
+                val bytes = if (s.contentLength > 0) s.contentLength else (probeMediaUrl(s.url, cfg.userAgent)?.contentLength ?: 0L)
                 val key = "direct_$qLabel"
                 if (seenVideoQualities.add(key)) {
                     options.add(
@@ -353,13 +647,14 @@ object VideoStreamExtractor {
                             sizeBytes = bytes,
                             downloadUrl = s.url,
                             mimeType = "video/mp4",
-                            isCombined = true
+                            isCombined = true,
+                            requestUserAgent = cfg.userAgent
                         )
                     )
                 }
             }
 
-            // 2. Add adaptive H.264 MP4 streams paired with best M4A audio (real 1080p/720p/480p with sound!)
+            // 2. Adaptive H.264 MP4 streams paired with M4A audio
             val adaptiveMp4Videos = adaptiveStreams
                 .filter {
                     it.hasVideo &&
@@ -371,11 +666,10 @@ object VideoStreamExtractor {
             for (v in adaptiveMp4Videos) {
                 val qLabel = v.qualityLabel.ifBlank { "${v.height}p" }
                 if (v.height < 240) continue
-                // Skip if we already have a direct combined stream at this exact height
                 if (combinedStreams.any { it.height == v.height }) continue
                 if (!seenVideoQualities.add("adaptive_${v.height}")) continue
 
-                val vBytes = if (v.contentLength > 0) v.contentLength else (probeMediaUrl(v.url)?.contentLength ?: 0L)
+                val vBytes = if (v.contentLength > 0) v.contentLength else (probeMediaUrl(v.url, cfg.userAgent)?.contentLength ?: 0L)
                 val totalBytes = if (bestM4a != null && vBytes > 0 && bestM4aSize > 0) vBytes + bestM4aSize else vBytes
 
                 options.add(
@@ -388,12 +682,13 @@ object VideoStreamExtractor {
                         downloadUrl = v.url,
                         audioStreamUrl = bestM4a?.url ?: "",
                         mimeType = "video/mp4",
-                        isCombined = bestM4a == null
+                        isCombined = bestM4a == null,
+                        requestUserAgent = cfg.userAgent
                     )
                 )
             }
 
-            // 3. Add real audio streams (M4A & WebM)
+            // 3. Audio streams
             val addedAudio = mutableSetOf<String>()
             for (a in adaptiveStreams.filter { !it.hasVideo && it.hasAudio }.sortedByDescending { it.bitrate }) {
                 val isMp4Audio = a.mimeType.contains("audio/mp4", ignoreCase = true)
@@ -401,17 +696,18 @@ object VideoStreamExtractor {
                 val kbps = (a.bitrate / 1000L).coerceAtLeast(48)
                 val key = "${ext}_${kbps / 32}"
                 if (!addedAudio.add(key)) continue
-                val bytes = if (a.contentLength > 0) a.contentLength else (probeMediaUrl(a.url)?.contentLength ?: 0L)
+                val bytes = if (a.contentLength > 0) a.contentLength else (probeMediaUrl(a.url, cfg.userAgent)?.contentLength ?: 0L)
                 options.add(
                     MediaFormatOption(
-                        label = "${ext.uppercase()} Audio (${kbps} kbps)",
+                        label = "${ext.uppercase()} Audio ($kbps kbps)",
                         fileType = "Audio",
                         ext = ext,
                         sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
                         sizeBytes = bytes,
                         downloadUrl = a.url,
                         mimeType = if (isMp4Audio) "audio/mp4" else "audio/webm",
-                        isCombined = true
+                        isCombined = true,
+                        requestUserAgent = cfg.userAgent
                     )
                 )
             }
@@ -424,6 +720,7 @@ object VideoStreamExtractor {
                 thumbnailUrl = thumbUrl,
                 mediaType = "Video",
                 sourceUrl = originalUrl,
+                isShort = isShort,
                 formats = options
             )
         } catch (e: Exception) {
@@ -432,7 +729,11 @@ object VideoStreamExtractor {
         }
     }
 
-    private suspend fun queryPipedInstances(videoId: String, originalUrl: String): ParsedVideoMetadata? {
+    private suspend fun queryPipedInstances(
+        videoId: String,
+        originalUrl: String,
+        detectedShort: Boolean
+    ): ParsedVideoMetadata? {
         val instances = listOf(
             "https://pipedapi.kavin.rocks",
             "https://pipedapi.adminforge.de",
@@ -453,6 +754,7 @@ object VideoStreamExtractor {
                 val title = json.optString("title", "").ifBlank { "YouTube Video ($videoId)" }
                 val durationSec = json.optLong("duration", 0L)
                 val thumb = json.optString("thumbnailUrl", "https://img.youtube.com/vi/$videoId/hqdefault.jpg")
+                val isShort = detectedShort || (durationSec in 1L..60L && title.contains("#short", ignoreCase = true))
 
                 val videoArr = json.optJSONArray("videoStreams") ?: JSONArray()
                 val audioArr = json.optJSONArray("audioStreams") ?: JSONArray()
@@ -480,7 +782,8 @@ object VideoStreamExtractor {
                             sizeBytes = len,
                             downloadUrl = u,
                             mimeType = if (format.contains("m4a")) "audio/mp4" else "audio/webm",
-                            isCombined = true
+                            isCombined = true,
+                            requestUserAgent = DESKTOP_UA
                         )
                     )
                 }
@@ -509,20 +812,95 @@ object VideoStreamExtractor {
                             downloadUrl = u,
                             audioStreamUrl = if (videoOnly) bestM4aUrl else "",
                             mimeType = "video/mp4",
-                            isCombined = !videoOnly
+                            isCombined = !videoOnly,
+                            requestUserAgent = DESKTOP_UA
                         )
                     )
                 }
 
-                val all = videoOptions + audioOptions
-                if (all.isNotEmpty()) {
+                val firstCandidate = videoOptions.firstOrNull()?.downloadUrl ?: audioOptions.firstOrNull()?.downloadUrl
+                if (firstCandidate != null && verifyStreamPlayable(firstCandidate, DESKTOP_UA)) {
+                    val all = videoOptions + audioOptions
+                    if (all.isNotEmpty()) {
+                        return ParsedVideoMetadata(
+                            title = title,
+                            duration = formatDurationSeconds(durationSec),
+                            thumbnailUrl = thumb,
+                            mediaType = "Video",
+                            sourceUrl = originalUrl,
+                            isShort = isShort,
+                            formats = all
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private suspend fun queryInvidiousInstances(
+        videoId: String,
+        originalUrl: String,
+        detectedShort: Boolean
+    ): ParsedVideoMetadata? {
+        val instances = listOf(
+            "https://inv.nadeko.net",
+            "https://yewtu.be",
+            "https://invidious.nerdvpn.de"
+        )
+        for (base in instances) {
+            try {
+                val req = Request.Builder()
+                    .url("$base/api/v1/videos/$videoId?local=true")
+                    .header("User-Agent", DESKTOP_UA)
+                    .build()
+                val resp = client.newCall(req).execute()
+                val bodyStr = resp.body?.string()
+                resp.close()
+                if (!resp.isSuccessful || bodyStr.isNullOrBlank()) continue
+
+                val json = JSONObject(bodyStr)
+                val title = json.optString("title", "").ifBlank { "YouTube Video ($videoId)" }
+                val lengthSec = json.optLong("lengthSeconds", 0L)
+                val thumb = "https://img.youtube.com/vi/$videoId/hqdefault.jpg"
+                val formatStreams = json.optJSONArray("formatStreams") ?: JSONArray()
+                val options = mutableListOf<MediaFormatOption>()
+
+                for (i in 0 until formatStreams.length()) {
+                    val fs = formatStreams.optJSONObject(i) ?: continue
+                    val rawUrl = fs.optString("url", "")
+                    if (rawUrl.isBlank()) continue
+                    val resolvedUrl = if (rawUrl.startsWith("http")) rawUrl else "$base$rawUrl"
+                    val qualityLabel = fs.optString("qualityLabel", "Video")
+                    val container = fs.optString("container", "mp4").lowercase()
+                    val probe = probeMediaUrl(resolvedUrl, DESKTOP_UA)
+                    val bytes = probe?.contentLength ?: -1L
+
+                    options.add(
+                        MediaFormatOption(
+                            label = "$qualityLabel ${container.uppercase()} (Proxy Direct)",
+                            fileType = "Video",
+                            ext = container,
+                            sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
+                            sizeBytes = bytes,
+                            downloadUrl = resolvedUrl,
+                            mimeType = "video/$container",
+                            isCombined = true,
+                            requestUserAgent = DESKTOP_UA
+                        )
+                    )
+                }
+
+                if (options.isNotEmpty() && verifyStreamPlayable(options.first().downloadUrl, DESKTOP_UA)) {
                     return ParsedVideoMetadata(
                         title = title,
-                        duration = formatDurationSeconds(durationSec),
+                        duration = formatDurationSeconds(lengthSec),
                         thumbnailUrl = thumb,
                         mediaType = "Video",
                         sourceUrl = originalUrl,
-                        formats = all
+                        isShort = detectedShort,
+                        formats = options
                     )
                 }
             } catch (_: Exception) {
@@ -543,13 +921,13 @@ object VideoStreamExtractor {
         val acceptRanges: Boolean
     )
 
-    fun probeMediaUrl(url: String): ProbeResult? {
-        // First try HEAD
+    fun probeMediaUrl(url: String, userAgent: String = MOBILE_UA): ProbeResult? {
+        // 1. Try HEAD
         try {
             val headReq = Request.Builder()
                 .url(url)
                 .head()
-                .header("User-Agent", MOBILE_UA)
+                .header("User-Agent", userAgent)
                 .header("Accept", "*/*")
                 .build()
             val headResp = client.newCall(headReq).execute()
@@ -561,7 +939,7 @@ object VideoStreamExtractor {
             val isSuccess = headResp.isSuccessful
             headResp.close()
 
-            if (isSuccess && contentLength > 0) {
+            if (isSuccess && (contentLength > 0 || !contentType.startsWith("text/html"))) {
                 return ProbeResult(
                     finalUrl = finalUrl,
                     contentLength = contentLength,
@@ -573,18 +951,18 @@ object VideoStreamExtractor {
         } catch (_: Exception) {
         }
 
-        // Fallback to GET with Range: bytes=0-0 (many CDNs block HEAD or omit Content-Length on HEAD)
-        return try {
+        // 2. Fallback to GET with Range: bytes=0-0
+        try {
             val rangeReq = Request.Builder()
                 .url(url)
-                .header("User-Agent", MOBILE_UA)
+                .header("User-Agent", userAgent)
                 .header("Range", "bytes=0-0")
                 .header("Accept", "*/*")
                 .build()
             val resp = client.newCall(rangeReq).execute()
             val finalUrl = resp.request.url.toString()
             val contentType = resp.header("Content-Type")?.substringBefore(";")?.trim()?.lowercase() ?: ""
-            val contentRange = resp.header("Content-Range") // e.g., bytes 0-0/12345678
+            val contentRange = resp.header("Content-Range")
             val totalFromRange = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
             val contentLength = if (totalFromRange > 0) {
                 totalFromRange
@@ -598,12 +976,39 @@ object VideoStreamExtractor {
             resp.close()
 
             if (ok) {
-                ProbeResult(
+                return ProbeResult(
                     finalUrl = finalUrl,
                     contentLength = contentLength,
                     mimeType = normalizeMimeType(contentType, finalUrl),
                     fileName = parseFileNameFromDisposition(disposition),
                     acceptRanges = acceptRanges
+                )
+            }
+        } catch (_: Exception) {
+        }
+
+        // 3. Final GET header peek (for CDNs that reject both HEAD and Range headers)
+        return try {
+            val getReq = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Accept", "*/*")
+                .build()
+            val resp = client.newCall(getReq).execute()
+            val finalUrl = resp.request.url.toString()
+            val contentType = resp.header("Content-Type")?.substringBefore(";")?.trim()?.lowercase() ?: ""
+            val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+            val disposition = resp.header("Content-Disposition")
+            val ok = resp.isSuccessful
+            resp.close()
+
+            if (ok) {
+                ProbeResult(
+                    finalUrl = finalUrl,
+                    contentLength = contentLength,
+                    mimeType = normalizeMimeType(contentType, finalUrl),
+                    fileName = parseFileNameFromDisposition(disposition),
+                    acceptRanges = false
                 )
             } else {
                 null
@@ -613,7 +1018,7 @@ object VideoStreamExtractor {
         }
     }
 
-    private suspend fun scrapeWebPageMedia(url: String): ParsedVideoMetadata? = coroutineScope {
+    private suspend fun scrapeWebPageMedia(url: String, detectedShort: Boolean): ParsedVideoMetadata? = coroutineScope {
         try {
             val req = Request.Builder()
                 .url(url)
@@ -636,9 +1041,8 @@ object VideoStreamExtractor {
                 ?: extractMetaContent(html, "twitter:image")
                 ?: ""
 
-            val candidateUrls = linkedSetOf<Pair<String, String>>() // Pair(url, labelHint)
+            val candidateUrls = linkedSetOf<Pair<String, String>>()
 
-            // OpenGraph & Twitter video meta tags
             listOf("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream").forEach { prop ->
                 extractMetaContent(html, prop)?.let { u ->
                     if (u.startsWith("http") && !u.contains(".m3u8")) {
@@ -647,7 +1051,6 @@ object VideoStreamExtractor {
                 }
             }
 
-            // HTML5 <video> and <source> tags
             val sourcePattern = Pattern.compile("<(?:video|source)[^>]+src=[\"'](https?://[^\"']+)[\"']", Pattern.CASE_INSENSITIVE)
             val sourceMatcher = sourcePattern.matcher(html)
             while (sourceMatcher.find()) {
@@ -657,7 +1060,6 @@ object VideoStreamExtractor {
                 }
             }
 
-            // JSON keys commonly used by social/video sites
             val jsonKeys = listOf(
                 "playable_url_quality_hd" to "HD Quality MP4",
                 "browser_native_hd_url" to "HD Quality MP4",
@@ -679,8 +1081,7 @@ object VideoStreamExtractor {
                 }
             }
 
-            // Generic direct .mp4 / .mp3 / .m4a / .webm URLs embedded in HTML/JSON
-            val mediaRegex = Pattern.compile("(https?:\\\\?/\\\\?/[^\"'\\s<>\\\\]+\\.(?:mp4|m4a|mp3|webm)(?:\\?[^\"'\\s<>]*)?)", Pattern.CASE_INSENSITIVE)
+            val mediaRegex = Pattern.compile("(https?:\\\\?/\\\\?/[^\"'\\s<>\\\\]+\\.(?:mp4|m4a|mp3|webm|mkv|mov)(?:\\?[^\"'\\s<>]*)?)", Pattern.CASE_INSENSITIVE)
             val mediaMatcher = mediaRegex.matcher(html)
             var count = 0
             while (mediaMatcher.find() && count < 8) {
@@ -691,11 +1092,10 @@ object VideoStreamExtractor {
 
             if (candidateUrls.isEmpty()) return@coroutineScope null
 
-            // Probe up to 6 candidates in parallel to verify reachability and real MB sizes!
             val probed = candidateUrls.take(6).map { (candidateUrl, labelHint) ->
                 async {
-                    val probe = probeMediaUrl(candidateUrl)
-                    if (probe != null && isDirectMediaMime(probe.mimeType, candidateUrl)) {
+                    val probe = probeMediaUrl(candidateUrl, DESKTOP_UA)
+                    if (probe != null && !probe.mimeType.startsWith("text/html")) {
                         val isAudio = probe.mimeType.startsWith("audio/") ||
                             candidateUrl.substringBefore("?").lowercase().let { it.endsWith(".mp3") || it.endsWith(".m4a") }
                         val ext = resolveExtension(probe.mimeType, candidateUrl, isAudio)
@@ -709,7 +1109,8 @@ object VideoStreamExtractor {
                             sizeBytes = probe.contentLength,
                             downloadUrl = probe.finalUrl,
                             mimeType = probe.mimeType,
-                            isCombined = true
+                            isCombined = true,
+                            requestUserAgent = DESKTOP_UA
                         )
                     } else null
                 }
@@ -723,6 +1124,7 @@ object VideoStreamExtractor {
                 thumbnailUrl = thumb,
                 mediaType = probed.first().fileType,
                 sourceUrl = url,
+                isShort = detectedShort,
                 formats = probed
             )
         } catch (_: Exception) {
@@ -730,7 +1132,7 @@ object VideoStreamExtractor {
         }
     }
 
-    private suspend fun queryCobaltInstances(url: String): ParsedVideoMetadata? {
+    private suspend fun queryCobaltInstances(url: String, detectedShort: Boolean): ParsedVideoMetadata? {
         val endpoints = listOf(
             "https://api.cobalt.tools/",
             "https://cobalt-api.kwiatekmiki.com/"
@@ -762,7 +1164,7 @@ object VideoStreamExtractor {
                 if (status == "tunnel" || status == "redirect" || status == "stream") {
                     val streamUrl = resJson.optString("url", "")
                     if (streamUrl.isNotBlank()) {
-                        val probe = probeMediaUrl(streamUrl)
+                        val probe = probeMediaUrl(streamUrl, DESKTOP_UA)
                         val bytes = probe?.contentLength ?: -1L
                         val mime = probe?.mimeType ?: "video/mp4"
                         val isAudio = mime.startsWith("audio/")
@@ -776,7 +1178,8 @@ object VideoStreamExtractor {
                                 sizeBytes = bytes,
                                 downloadUrl = streamUrl,
                                 mimeType = mime,
-                                isCombined = true
+                                isCombined = true,
+                                requestUserAgent = DESKTOP_UA
                             )
                         )
                     }
@@ -788,7 +1191,7 @@ object VideoStreamExtractor {
                         if (u.isBlank()) continue
                         val type = item.optString("type", "video")
                         val isAudio = type == "audio"
-                        val probe = probeMediaUrl(u)
+                        val probe = probeMediaUrl(u, DESKTOP_UA)
                         val bytes = probe?.contentLength ?: -1L
                         val mime = probe?.mimeType ?: if (isAudio) "audio/mp4" else "video/mp4"
                         val ext = resolveExtension(mime, u, isAudio)
@@ -801,7 +1204,8 @@ object VideoStreamExtractor {
                                 sizeBytes = bytes,
                                 downloadUrl = u,
                                 mimeType = mime,
-                                isCombined = true
+                                isCombined = true,
+                                requestUserAgent = DESKTOP_UA
                             )
                         )
                     }
@@ -816,6 +1220,7 @@ object VideoStreamExtractor {
                         thumbnailUrl = "",
                         mediaType = options.first().fileType,
                         sourceUrl = url,
+                        isShort = detectedShort,
                         formats = options
                     )
                 }
@@ -841,34 +1246,41 @@ object VideoStreamExtractor {
         }
     }
 
-    private fun isDirectMediaMime(mimeType: String, url: String): Boolean {
-        if (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) return true
+    private fun hasExplicitMediaExtension(url: String): Boolean {
         val lowerPath = url.substringBefore("?").lowercase()
-        val hasMediaExt = listOf(".mp4", ".mkv", ".webm", ".mov", ".avi", ".3gp", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac")
+        return listOf(".mp4", ".mkv", ".webm", ".mov", ".avi", ".3gp", ".ts", ".m4v", ".flv", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus")
             .any { lowerPath.endsWith(it) }
-        return hasMediaExt && (mimeType == "application/octet-stream" || mimeType.isBlank() || mimeType.startsWith("binary/"))
+    }
+
+    private fun isDirectDownloadableMedia(mimeType: String, url: String): Boolean {
+        if (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) return true
+        val hasMediaExt = hasExplicitMediaExtension(url)
+        return hasMediaExt || mimeType == "application/octet-stream" || mimeType.startsWith("binary/")
     }
 
     private fun normalizeMimeType(rawMime: String, url: String): String {
         if (rawMime.startsWith("video/") || rawMime.startsWith("audio/")) return rawMime
         val lower = url.substringBefore("?").lowercase()
         return when {
-            lower.endsWith(".mp4") -> "video/mp4"
+            lower.endsWith(".mp4") || lower.endsWith(".m4v") -> "video/mp4"
             lower.endsWith(".webm") -> "video/webm"
             lower.endsWith(".mkv") -> "video/x-matroska"
             lower.endsWith(".mov") -> "video/quicktime"
+            lower.endsWith(".avi") -> "video/x-msvideo"
+            lower.endsWith(".3gp") -> "video/3gpp"
             lower.endsWith(".mp3") -> "audio/mpeg"
             lower.endsWith(".m4a") -> "audio/mp4"
             lower.endsWith(".wav") -> "audio/wav"
-            lower.endsWith(".ogg") -> "audio/ogg"
+            lower.endsWith(".ogg") || lower.endsWith(".opus") -> "audio/ogg"
             lower.endsWith(".aac") -> "audio/aac"
+            lower.endsWith(".flac") -> "audio/flac"
             else -> rawMime.ifBlank { "video/mp4" }
         }
     }
 
     private fun resolveExtension(mimeType: String, url: String, isAudio: Boolean): String {
         val pathExt = url.substringBefore("?").substringAfterLast(".", "").lowercase()
-        if (pathExt in listOf("mp4", "mkv", "webm", "mov", "mp3", "m4a", "wav", "aac", "ogg", "flac")) {
+        if (pathExt in listOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts", "flv", "mp3", "m4a", "wav", "aac", "ogg", "flac", "opus")) {
             return pathExt
         }
         return when {
@@ -877,6 +1289,8 @@ object VideoStreamExtractor {
             mimeType.contains("audio/mp4") || mimeType.contains("aac") -> "m4a"
             mimeType.contains("wav") -> "wav"
             mimeType.contains("ogg") -> "ogg"
+            mimeType.contains("flac") -> "flac"
+            mimeType.contains("quicktime") -> "mov"
             mimeType.contains("matroska") -> "mkv"
             isAudio -> "m4a"
             else -> "mp4"
@@ -945,6 +1359,14 @@ object VideoStreamExtractor {
             String.format("%d:%02d:%02d", hrs, mins, secs)
         } else {
             String.format("%02d:%02d", mins, secs)
+        }
+    }
+
+    private fun formatViewCount(views: Long): String {
+        return when {
+            views >= 1_000_000L -> String.format("%.1fM views", views / 1_000_000.0)
+            views >= 1_000L -> String.format("%.1fK views", views / 1_000.0)
+            else -> "$views views"
         }
     }
 }
