@@ -19,6 +19,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +33,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.network.MediaFormatOption
 import com.example.ui.theme.LocalVeloColors
@@ -50,6 +54,8 @@ fun FormatSelectionBottomSheet(
     val metadata by viewModel.parsedVideoMetadata.collectAsState()
     val isLoading by viewModel.isLoadingStreamDetails.collectAsState()
     val metadataError by viewModel.metadataError.collectAsState()
+    val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsState()
+    var hasSelectedFormat by remember(metadata?.sourceUrl) { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -154,37 +160,14 @@ fun FormatSelectionBottomSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = velo.textSecondary
                             )
-                            Box(
+                            VeloNeonButton(
+                                text = "Retry Link Analysis",
+                                icon = Icons.Default.Refresh,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(24.dp))
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(NeonMagentaBright, NeonVioletBright, NeonPurpleDeep)
-                                        )
-                                    )
-                                    .clickable { viewModel.retryLastAnalysis() }
                                     .testTag("retry_extract_button"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = "Retry",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "Retry Link Analysis",
-                                        color = Color.White,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
+                                onClick = { viewModel.retryLastAnalysis() }
+                            )
                         }
                     }
                 }
@@ -260,7 +243,11 @@ fun FormatSelectionBottomSheet(
                         if (videoOptions.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = "Video Formats (Saves directly to Gallery)",
+                                    text = if (autoSaveToGallery) {
+                                        "Video Formats (Auto-saves to Gallery)"
+                                    } else {
+                                        "Video Formats (Saves inside App only)"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = velo.accentPrimary,
@@ -272,8 +259,11 @@ fun FormatSelectionBottomSheet(
                                     option = option,
                                     testTagName = "format_option_video_$index"
                                 ) {
-                                    viewModel.startDownload(context, option)
-                                    onFormatSelected()
+                                    if (!hasSelectedFormat) {
+                                        hasSelectedFormat = true
+                                        viewModel.startDownload(context, option)
+                                        onFormatSelected()
+                                    }
                                 }
                             }
                         }
@@ -281,7 +271,11 @@ fun FormatSelectionBottomSheet(
                         if (audioOptions.isNotEmpty()) {
                             item {
                                 Text(
-                                    text = "Audio Formats (Saves directly to Music)",
+                                    text = if (autoSaveToGallery) {
+                                        "Audio Formats (Auto-saves to Music)"
+                                    } else {
+                                        "Audio Formats (Saves inside App only)"
+                                    },
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = velo.accentSecondary,
@@ -293,8 +287,11 @@ fun FormatSelectionBottomSheet(
                                     option = option,
                                     testTagName = "format_option_audio_$index"
                                 ) {
-                                    viewModel.startDownload(context, option)
-                                    onFormatSelected()
+                                    if (!hasSelectedFormat) {
+                                        hasSelectedFormat = true
+                                        viewModel.startDownload(context, option)
+                                        onFormatSelected()
+                                    }
                                 }
                             }
                         }
@@ -392,22 +389,15 @@ fun FormatOptionRow(
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(listOf(NeonMagentaBright, NeonPurpleDeep))
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Download,
-                    contentDescription = "Download ${option.label}",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            VeloNeonButton(
+                text = "Get",
+                icon = Icons.Default.Download,
+                minHeight = 40.dp,
+                fontSize = 12.sp,
+                horizontalPadding = 12.dp,
+                glowElevation = 8.dp,
+                onClick = onClick
+            )
         }
     }
 }

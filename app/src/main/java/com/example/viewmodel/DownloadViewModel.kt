@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -33,7 +34,11 @@ data class FeedItem(
 
 class DownloadViewModel(private val repository: DownloadRepository) : ViewModel() {
 
+    private val _hasLoadedDownloads = MutableStateFlow(false)
+    val hasLoadedDownloads: StateFlow<Boolean> = _hasLoadedDownloads.asStateFlow()
+
     val allDownloads: StateFlow<List<DownloadEntity>> = repository.allDownloads
+        .onEach { _hasLoadedDownloads.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val privateDownloads: StateFlow<List<DownloadEntity>> = repository.privateDownloads
@@ -80,9 +85,66 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
     private val _isDarkTheme = MutableStateFlow(repository.getIsDarkTheme())
     val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
 
+    private val _autoSaveToGallery = MutableStateFlow(repository.getAutoSaveToGallery())
+    val autoSaveToGallery: StateFlow<Boolean> = _autoSaveToGallery.asStateFlow()
+
+    private val _resumeEnabled = MutableStateFlow(repository.getResumeEnabled())
+    val resumeEnabled: StateFlow<Boolean> = _resumeEnabled.asStateFlow()
+
+    private val _wifiOnly = MutableStateFlow(repository.getWifiOnly())
+    val wifiOnly: StateFlow<Boolean> = _wifiOnly.asStateFlow()
+
+    private val _notificationsEnabled = MutableStateFlow(repository.getNotificationsEnabled())
+    val notificationsEnabled: StateFlow<Boolean> = _notificationsEnabled.asStateFlow()
+
     fun setDarkTheme(isDark: Boolean) {
         _isDarkTheme.value = isDark
         repository.setIsDarkTheme(isDark)
+    }
+
+    fun setAutoSaveToGallery(enabled: Boolean) {
+        _autoSaveToGallery.value = enabled
+        repository.setAutoSaveToGallery(enabled)
+    }
+
+    fun setResumeEnabled(enabled: Boolean) {
+        _resumeEnabled.value = enabled
+        repository.setResumeEnabled(enabled)
+    }
+
+    fun setWifiOnly(enabled: Boolean) {
+        _wifiOnly.value = enabled
+        repository.setWifiOnly(enabled)
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        _notificationsEnabled.value = enabled
+        repository.setNotificationsEnabled(enabled)
+    }
+
+    fun exportDownloadToGallery(download: DownloadEntity, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                repository.exportToPublicGallery(download)
+            }
+            onResult(ok)
+        }
+    }
+
+    fun renameDownload(download: DownloadEntity, newTitle: String, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                repository.renameDownload(download, newTitle)
+            }
+            onResult(ok)
+        }
+    }
+
+    fun updateDownloadDuration(id: Int, duration: String) {
+        if (duration.isBlank() || duration == "--:--") return
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateDuration(id, duration)
+        }
     }
 
     fun setupVaultPasswords(primary: String, backup: String) {
@@ -173,24 +235,39 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
         }
     }
 
-    fun startDownload(context: Context, formatOption: MediaFormatOption, customTitle: String? = null) {
-        viewModelScope.launch {
-            val metadata = _parsedVideoMetadata.value
-            val title = (customTitle ?: metadata?.title ?: "Velo Download")
-                .trim()
-                .ifBlank { "Velo Download" }
-            val safeTitle = title.replace("[^a-zA-Z0-9._\\-]".toRegex(), "_").take(64)
-            val ext = formatOption.ext.lowercase().ifBlank {
-                if (formatOption.fileType == "Audio") "m4a" else "mp4"
-            }
+    private var lastStartedKey: String = ""
+    private var lastStartedTimeMs: Long = 0L
 
+    fun startDownload(context: Context, formatOption: MediaFormatOption, customTitle: String? = null) {
+        val dedupKey = "${formatOption.downloadUrl}|${formatOption.label}"
+        val now = System.currentTimeMillis()
+        if (dedupKey == lastStartedKey && (now - lastStartedTimeMs) < 1500L) {
+            _isBottomSheetVisible.value = false
+            return
+        }
+        lastStartedKey = dedupKey
+        lastStartedTimeMs = now
+
+        // Close sheet immediately on UI thread for zero-latency feel
+        _isBottomSheetVisible.value = false
+
+        val metadata = _parsedVideoMetadata.value
+        val title = (customTitle ?: metadata?.title ?: "Velo Download")
+            .trim()
+            .ifBlank { "Velo Download" }
+        val safeTitle = title.replace("[^a-zA-Z0-9._\\-]".toRegex(), "_").take(64)
+        val ext = formatOption.ext.lowercase().ifBlank {
+            if (formatOption.fileType == "Audio") "m4a" else "mp4"
+        }
+        val source = metadata?.sourceUrl ?: lastAnalyzedUrl
+        val isShortItem = (metadata?.isShort == true || VideoStreamExtractor.isShortUrl(source)) &&
+            formatOption.fileType == "Video"
+
+        viewModelScope.launch(Dispatchers.IO) {
             val workDir = File(context.filesDir, "active_downloads").apply {
                 if (!exists()) mkdirs()
             }
-            val workingFile = File(workDir, "${safeTitle}_${System.currentTimeMillis()}.$ext")
-            val source = metadata?.sourceUrl ?: lastAnalyzedUrl
-            val isShortItem = (metadata?.isShort == true || VideoStreamExtractor.isShortUrl(source)) &&
-                formatOption.fileType == "Video"
+            val workingFile = File(workDir, "${safeTitle}_$now.$ext")
 
             val entity = DownloadEntity(
                 title = title,
@@ -203,9 +280,9 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
                 mimeType = formatOption.mimeType,
                 totalSize = formatOption.sizeBytes.coerceAtLeast(0L),
                 downloadedSize = 0L,
-                progress = 0,
-                speedText = "Queued...",
-                status = "QUEUED",
+                progress = 1,
+                speedText = "Starting...",
+                status = "DOWNLOADING",
                 errorMessage = "",
                 supportsResume = true,
                 isShort = isShortItem,
@@ -213,13 +290,11 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
                 thumbnailUrl = metadata?.thumbnailUrl ?: "",
                 mediaType = formatOption.fileType,
                 duration = metadata?.duration ?: "--:--",
-                timestamp = System.currentTimeMillis()
+                timestamp = now
             )
 
             val insertedId = repository.insert(entity)
             repository.startDownload(insertedId)
-
-            _isBottomSheetVisible.value = false
         }
     }
 
@@ -232,8 +307,8 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
     }
 
     fun retryDownload(downloadId: Int) {
-        viewModelScope.launch {
-            repository.updateStatus(downloadId, "QUEUED")
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.resetForRetry(downloadId)
             repository.retryDownload(downloadId)
         }
     }
@@ -311,28 +386,7 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
         }
     }
 
-    private fun getPublicAudioStreams(): List<FeedItem> {
-        return listOf(
-            FeedItem(
-                id = "m1",
-                title = "SoundHelix Melodic Piano Symphony",
-                channel = "SoundHelix Audio Labs",
-                duration = "06:12",
-                views = "Public MP3",
-                thumbnailUrl = "",
-                mediaUrl = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-            ),
-            FeedItem(
-                id = "m2",
-                title = "Acoustic Horizon Lo-Fi Waves",
-                channel = "SoundHelix Audio Labs",
-                duration = "07:05",
-                views = "Public MP3",
-                thumbnailUrl = "",
-                mediaUrl = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-2.mp3"
-            )
-        )
-    }
+    private fun getPublicAudioStreams(): List<FeedItem> = emptyList()
 }
 
 class DownloadViewModelFactory(private val repository: DownloadRepository) : ViewModelProvider.Factory {

@@ -245,6 +245,56 @@ object MediaMuxerHelper {
     }
 
     /**
+     * Saves the completed file strictly inside app-private persistent storage (NOT added to Android Gallery)
+     * when the user turns OFF "Auto-Save to Gallery" in Settings.
+     */
+    fun saveToAppInternalStorage(
+        context: Context,
+        sourceFile: File,
+        displayTitle: String,
+        ext: String,
+        isVideo: Boolean
+    ): Pair<String, String> {
+        val cleanTitle = displayTitle
+            .replace("[^a-zA-Z0-9._\\- ]".toRegex(), "_")
+            .trim()
+            .take(64)
+            .ifEmpty { "Velo_${System.currentTimeMillis()}" }
+        val cleanExt = ext.lowercase().removePrefix(".").ifEmpty { if (isVideo) "mp4" else "m4a" }
+        val subFolder = if (isVideo) "videos" else "audio"
+        val targetDir = File(File(context.filesDir, "velo_saved_media"), subFolder).apply {
+            if (!exists()) mkdirs()
+        }
+        val destFile = File(targetDir, "${cleanTitle}_${System.currentTimeMillis() % 100000}.$cleanExt")
+        try {
+            if (!sourceFile.renameTo(destFile)) {
+                sourceFile.copyTo(destFile, overwrite = true)
+                sourceFile.delete()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        val finalFile = if (destFile.exists() && destFile.length() > 0L) destFile else sourceFile
+        val uriStr = try {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                finalFile
+            ).toString()
+        } catch (_: Exception) {
+            Uri.fromFile(finalFile).toString()
+        }
+        return Pair(uriStr, finalFile.absolutePath)
+    }
+
+    /**
+     * Exports an existing app-stored file to the public Android Gallery or Music library on demand.
+     */
+    fun isSavedInPublicMediaStore(galleryUri: String): Boolean {
+        return galleryUri.startsWith("content://media/")
+    }
+
+    /**
      * Saves the completed file directly into the public Android Gallery (Movies/VeloDownloader)
      * or Music library (Music/VeloDownloader) via MediaStore on API 29+, or public storage + MediaScanner on older APIs.
      */
@@ -393,4 +443,177 @@ object MediaMuxerHelper {
             false
         }
     }
+
+    fun shareMediaFile(
+        context: Context,
+        galleryUri: String,
+        filePath: String,
+        mimeType: String,
+        title: String
+    ): Boolean {
+        return try {
+            val uri = when {
+                galleryUri.startsWith("content://") -> Uri.parse(galleryUri)
+                filePath.isNotEmpty() && File(filePath).exists() -> {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+                }
+                else -> return false
+            }
+            val safeMime = mimeType.ifBlank { "*/*" }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = safeMime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(intent, "Share $title"))
+            true
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false
+        }
+    }
+
+    fun renameMediaFile(
+        context: Context,
+        galleryUri: String,
+        filePath: String,
+        newTitle: String,
+        defaultExt: String
+    ): Pair<String, String> {
+        val cleanBase = newTitle
+            .trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .trim('.', ' ')
+            .ifBlank { "Velo_Media" }
+            .take(80)
+
+        var updatedUri = galleryUri
+        var updatedPath = filePath
+
+        // 1. Update public MediaStore DISPLAY_NAME when owned
+        if (isSavedInPublicMediaStore(galleryUri)) {
+            runCatching {
+                val parsed = Uri.parse(galleryUri)
+                val ext = defaultExt.trimStart('.').ifBlank { "mp4" }
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "$cleanBase.$ext")
+                    put(android.provider.MediaStore.MediaColumns.TITLE, cleanBase)
+                }
+                context.contentResolver.update(parsed, values, null, null)
+            }
+        }
+
+        // 2. Rename physical file on disk if present & writable
+        if (filePath.isNotBlank()) {
+            val oldFile = File(filePath)
+            if (oldFile.exists() && oldFile.isFile) {
+                val ext = oldFile.extension.ifBlank { defaultExt.trimStart('.').ifBlank { "mp4" } }
+                var candidate = File(oldFile.parentFile, "$cleanBase.$ext")
+                if (candidate.absolutePath != oldFile.absolutePath) {
+                    if (candidate.exists()) {
+                        candidate = File(oldFile.parentFile, "${cleanBase}_${System.currentTimeMillis() % 10000}.$ext")
+                    }
+                    if (runCatching { oldFile.renameTo(candidate) }.getOrDefault(false)) {
+                        updatedPath = candidate.absolutePath
+                        if (galleryUri.startsWith("content://${context.packageName}.fileprovider")) {
+                            updatedUri = runCatching {
+                                FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    candidate
+                                ).toString()
+                            }.getOrDefault(updatedUri)
+                        }
+                    }
+                }
+            }
+        }
+
+        return updatedUri to updatedPath
+    }
+
+    fun resolveActualFileSize(
+        context: Context,
+        galleryUri: String,
+        filePath: String,
+        fallbackBytes: Long
+    ): Long {
+        if (filePath.isNotBlank()) {
+            val f = File(filePath)
+            if (f.exists() && f.length() > 0L) return f.length()
+        }
+        if (galleryUri.startsWith("content://")) {
+            val len = runCatching {
+                context.contentResolver.openAssetFileDescriptor(Uri.parse(galleryUri), "r")?.use { afd ->
+                    if (afd.length > 0L) afd.length else -1L
+                } ?: -1L
+            }.getOrDefault(-1L)
+            if (len > 0L) return len
+        }
+        return fallbackBytes.coerceAtLeast(0L)
+    }
+
+    fun extractFormattedDuration(
+        context: Context,
+        galleryUri: String,
+        filePath: String
+    ): String? {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            val bound = when {
+                filePath.isNotBlank() && File(filePath).exists() && File(filePath).canRead() -> {
+                    retriever.setDataSource(filePath)
+                    true
+                }
+                galleryUri.startsWith("content://") -> {
+                    retriever.setDataSource(context, Uri.parse(galleryUri))
+                    true
+                }
+                else -> false
+            }
+            if (!bound) return null
+            val ms = retriever
+                .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: return null
+            if (ms <= 0L) return null
+            val totalSec = ms / 1000L
+            val hrs = totalSec / 3600L
+            val mins = (totalSec % 3600L) / 60L
+            val secs = totalSec % 60L
+            if (hrs > 0L) String.format("%d:%02d:%02d", hrs, mins, secs)
+            else String.format("%02d:%02d", mins, secs)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    fun extractVideoFrameBitmap(
+        context: Context,
+        galleryUri: String,
+        filePath: String
+    ): android.graphics.Bitmap? {
+        val retriever = android.media.MediaMetadataRetriever()
+        return try {
+            when {
+                filePath.isNotBlank() && File(filePath).exists() && File(filePath).canRead() -> {
+                    retriever.setDataSource(filePath)
+                }
+                galleryUri.startsWith("content://") -> {
+                    retriever.setDataSource(context, Uri.parse(galleryUri))
+                }
+                else -> return null
+            }
+            retriever.getFrameAtTime(1_000_000L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
 }
+

@@ -2,42 +2,31 @@ package com.example.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
-import androidx.compose.material3.*
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.example.ui.components.BeamedMusicNoteIcon
 import com.example.ui.components.BrandPlayOrbitLogo
+import com.example.ui.components.CleanFolderIcon
 import com.example.ui.components.FormatSelectionBottomSheet
+import com.example.ui.components.GlassNavItem
+import com.example.ui.components.NeonGlassBottomBar
 import com.example.ui.components.ObsidianNeonWavesBackground
+import com.example.ui.components.VeloPrimaryGradientBrush
 import com.example.ui.theme.LocalVeloColors
-import com.example.ui.theme.NeonMagentaBright
-import com.example.ui.theme.NeonPurpleDeep
-import com.example.ui.theme.NeonVioletBorder
-import com.example.ui.theme.NeonVioletBright
 import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
 import kotlinx.coroutines.delay
@@ -45,13 +34,12 @@ import kotlinx.coroutines.delay
 sealed class AppTab(
     val route: String,
     val title: String,
-    val activeIcon: ImageVector,
-    val inactiveIcon: ImageVector
+    val icon: ImageVector
 ) {
-    object Home : AppTab("home", "Home", Icons.Filled.Home, Icons.Outlined.Home)
-    object Music : AppTab("music", "Music", Icons.Filled.MusicNote, Icons.Outlined.MusicNote)
-    object MyFiles : AppTab("my_files", "File", Icons.Filled.Download, Icons.Outlined.Download)
-    object Me : AppTab("me", "Me", Icons.Filled.Person, Icons.Outlined.Person)
+    object Home : AppTab("home", "Home", Icons.Rounded.Home)
+    object Music : AppTab("music", "Music", BeamedMusicNoteIcon)
+    object MyFiles : AppTab("my_files", "File", CleanFolderIcon)
+    object Me : AppTab("me", "Me", Icons.Rounded.Person)
 }
 
 @Composable
@@ -83,7 +71,7 @@ fun MainScreen(
     }
 
     LaunchedEffect(Unit) {
-        delay(1000)
+        delay(650)
         showSplash = false
     }
 
@@ -105,7 +93,7 @@ fun MainScreen(
                 .fillMaxSize()
                 .background(velo.background)
         ) {
-            val bottomContentPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 88.dp
+            val bottomContentPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 86.dp
 
             Box(
                 modifier = Modifier
@@ -141,14 +129,27 @@ fun MainScreen(
                 }
             }
 
-            NeonFloatingBottomBar(
-                selectedTab = selectedTab,
-                activeDownloadCount = activeDownloadCount,
-                onSelectTab = { selectedTab = it },
+            val tabs = remember {
+                listOf(AppTab.Home, AppTab.Music, AppTab.MyFiles, AppTab.Me)
+            }
+            val navItems = remember(activeDownloadCount) {
+                tabs.map { tab ->
+                    GlassNavItem(
+                        route = tab.route,
+                        title = tab.title,
+                        icon = tab.icon,
+                        badgeCount = if (tab == AppTab.MyFiles) activeDownloadCount else 0
+                    )
+                }
+            }
+            NeonGlassBottomBar(
+                items = navItems,
+                selectedIndex = tabs.indexOf(selectedTab).coerceAtLeast(0),
+                onSelectIndex = { idx -> selectedTab = tabs[idx] },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
             )
         }
     }
@@ -165,165 +166,14 @@ fun MainScreen(
 }
 
 @Composable
-private fun NeonFloatingBottomBar(
-    selectedTab: AppTab,
-    activeDownloadCount: Int,
-    onSelectTab: (AppTab) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val velo = LocalVeloColors.current
-    val tabs = listOf(
-        AppTab.Home,
-        AppTab.Music,
-        AppTab.MyFiles,
-        AppTab.Me
-    )
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(68.dp)
-            .shadow(
-                elevation = if (velo.isDark) 20.dp else 14.dp,
-                shape = RoundedCornerShape(34.dp),
-                ambientColor = NeonVioletBright.copy(alpha = if (velo.isDark) 0.55f else 0.25f),
-                spotColor = NeonMagentaBright.copy(alpha = if (velo.isDark) 0.55f else 0.25f)
-            )
-            .clip(RoundedCornerShape(34.dp))
-            .background(velo.surface.copy(alpha = 0.96f))
-            .border(
-                width = 1.2.dp,
-                brush = Brush.horizontalGradient(
-                    colors = listOf(
-                        NeonMagentaBright.copy(alpha = if (velo.isDark) 0.7f else 0.45f),
-                        velo.border.copy(alpha = 0.6f),
-                        NeonPurpleDeep.copy(alpha = if (velo.isDark) 0.7f else 0.45f)
-                    )
-                ),
-                shape = RoundedCornerShape(34.dp)
-            )
-            .padding(4.dp)
-            .testTag("bottom_nav_bar")
-    ) {
-        Row(
-            modifier = Modifier.fillMaxSize(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            tabs.forEach { tab ->
-                val isSelected = selectedTab == tab
-                val scale by animateFloatAsState(
-                    targetValue = if (isSelected) 1.0f else 0.95f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    ),
-                    label = "tab_scale_${tab.route}"
-                )
-                val contentColor by animateColorAsState(
-                    targetValue = if (isSelected) Color.White else velo.textSecondary,
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                    label = "tab_color_${tab.route}"
-                )
-
-                val itemModifier = if (isSelected) {
-                    Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .scale(scale)
-                        .shadow(
-                            elevation = 12.dp,
-                            shape = RoundedCornerShape(30.dp),
-                            ambientColor = NeonMagentaBright.copy(alpha = 0.7f),
-                            spotColor = NeonMagentaBright.copy(alpha = 0.7f)
-                        )
-                        .clip(RoundedCornerShape(30.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    NeonMagentaBright,
-                                    NeonVioletBright,
-                                    NeonPurpleDeep
-                                )
-                            )
-                        )
-                        .border(
-                            width = 0.8.dp,
-                            color = Color.White.copy(alpha = 0.3f),
-                            shape = RoundedCornerShape(30.dp)
-                        )
-                } else {
-                    Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .scale(scale)
-                        .clip(RoundedCornerShape(30.dp))
-                }
-
-                Box(
-                    modifier = itemModifier
-                        .minimumInteractiveComponentSize()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = ripple(color = NeonMagentaBright),
-                            onClick = { onSelectTab(tab) }
-                        )
-                        .testTag("nav_item_${tab.route}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        if (tab == AppTab.MyFiles && activeDownloadCount > 0) {
-                            BadgedBox(
-                                badge = {
-                                    Badge(
-                                        containerColor = NeonMagentaBright,
-                                        contentColor = Color.White
-                                    ) {
-                                        Text("$activeDownloadCount")
-                                    }
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
-                                    contentDescription = tab.title,
-                                    tint = contentColor,
-                                    modifier = Modifier.size(23.dp)
-                                )
-                            }
-                        } else {
-                            Icon(
-                                imageVector = if (isSelected) tab.activeIcon else tab.inactiveIcon,
-                                contentDescription = tab.title,
-                                tint = contentColor,
-                                modifier = Modifier.size(23.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = tab.title,
-                            fontSize = 12.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = contentColor,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun SplashScreen() {
     val velo = LocalVeloColors.current
     var loadingProgress by remember { mutableStateOf(0f) }
 
     LaunchedEffect(Unit) {
-        val steps = 20
+        val steps = 16
         for (i in 1..steps) {
-            delay(35)
+            delay(30)
             loadingProgress = i.toFloat() / steps.toFloat()
         }
     }
@@ -369,11 +219,7 @@ fun SplashScreen() {
                         .fillMaxWidth(loadingProgress)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(3.dp))
-                        .background(
-                            Brush.horizontalGradient(
-                                colors = listOf(NeonVioletBright, NeonMagentaBright)
-                            )
-                        )
+                        .background(VeloPrimaryGradientBrush)
                 )
             }
         }

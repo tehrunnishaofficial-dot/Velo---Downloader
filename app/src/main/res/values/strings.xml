@@ -1,4 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Velo Downloader</string>
+    <string name="me_brand_link_to">Link to </string>
+    <string name="me_brand_video">Video</string>
+    <string name="me_brand_downloader">Downloader</string>
+    <string name="me_settings_button_cd">Download settings</string>
+    <string name="me_default_avatar_cd">Default profile avatar</string>
+    <string name="me_tagline">Download  •  Enjoy  •  Share</string>
+    <string name="me_stat_downloads">Downloads</string>
+    <string name="me_stat_total_size">Total Size</string>
+    <string name="me_stat_free_space">Free Space</string>
+    <string name="me_setting_theme_title">App Theme</string>
+    <string name="me_setting_theme_desc">Choose your favorite theme</string>
+    <string name="me_theme_purple_short">Purple</string>
+    <string name="me_theme_light_short">Light</string>
+    <string name="me_setting_notifications_title">Notifications</string>
+    <string name="me_setting_notifications_desc">Get download notifications</string>
+    <string name="me_setting_privacy_title">Privacy &amp; Security</string>
+    <string name="me_setting_privacy_desc">Manage your privacy</string>
+    <string name="me_setting_rate_title">Rate Us</string>
+    <string name="me_setting_rate_desc">Support us with your rating</string>
+    <string name="me_setting_share_title">Share App</string>
+    <string name="me_setting_share_desc">Share with your friends</string>
+    <string name="me_setting_about_title">About App</string>
+    <string name="me_version_format">Version %1$s</string>
+    <string name="me_share_subject">%1$s — Video &amp; Audio Downloader</string>
+    <string name="me_share_body">Check out %1$s for fast video, HLS, and audio downloads:\n%2$s</string>
+    <string name="me_share_chooser_title">Share %1$s</string>
 </resources>

@@ -22,6 +22,30 @@ class DownloadRepository(private val context: Context) {
         prefs.edit().putBoolean("is_dark_theme", isDark).apply()
     }
 
+    fun getAutoSaveToGallery(): Boolean = prefs.getBoolean("auto_save_gallery", true)
+
+    fun setAutoSaveToGallery(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_save_gallery", enabled).apply()
+    }
+
+    fun getResumeEnabled(): Boolean = prefs.getBoolean("resume_enabled", true)
+
+    fun setResumeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("resume_enabled", enabled).apply()
+    }
+
+    fun getWifiOnly(): Boolean = prefs.getBoolean("wifi_only", false)
+
+    fun setWifiOnly(enabled: Boolean) {
+        prefs.edit().putBoolean("wifi_only", enabled).apply()
+    }
+
+    fun getNotificationsEnabled(): Boolean = prefs.getBoolean("notifications_enabled", true)
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("notifications_enabled", enabled).apply()
+    }
+
     // =========================================================================
     // PRIVATE VAULT PASSWORD & BACKUP RECOVERY SECURITY
     // =========================================================================
@@ -112,6 +136,55 @@ class DownloadRepository(private val context: Context) {
         }
     }
 
+    suspend fun exportToPublicGallery(download: DownloadEntity): Boolean {
+        if (MediaMuxerHelper.isSavedInPublicMediaStore(download.galleryUri)) return true
+        val src = java.io.File(download.filePath)
+        if (!src.exists() || src.length() <= 0L) return false
+        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val ext = src.extension.lowercase().ifBlank { if (isVideo) "mp4" else "m4a" }
+        val (newUri, newPath) = MediaMuxerHelper.saveToPublicGalleryOrMusic(
+            context = context,
+            sourceFile = src,
+            displayTitle = download.title,
+            ext = ext,
+            mimeType = download.mimeType,
+            isVideo = isVideo
+        )
+        downloadDao.updateMediaLocation(download.id, newUri, newPath)
+        return true
+    }
+
+    suspend fun renameDownload(download: DownloadEntity, newTitle: String): Boolean {
+        val trimmed = newTitle.trim()
+        if (trimmed.isBlank()) return false
+        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val defaultExt = download.mimeType.substringAfter("/", if (isVideo) "mp4" else "m4a")
+            .lowercase()
+            .ifBlank { if (isVideo) "mp4" else "m4a" }
+        val baseWithoutExt = trimmed.removeSuffix(".$defaultExt")
+            .removeSuffix(".${defaultExt.uppercase()}")
+            .trim()
+            .ifBlank { trimmed }
+        val (newUri, newPath) = MediaMuxerHelper.renameMediaFile(
+            context = context,
+            galleryUri = download.galleryUri,
+            filePath = download.filePath,
+            newTitle = baseWithoutExt,
+            defaultExt = defaultExt
+        )
+        downloadDao.renameDownload(
+            id = download.id,
+            title = baseWithoutExt,
+            galleryUri = newUri,
+            filePath = newPath
+        )
+        return true
+    }
+
+    suspend fun updateDuration(id: Int, duration: String) {
+        downloadDao.updateDuration(id, duration)
+    }
+
     // =========================================================================
     // DOWNLOAD DATABASE & FOREGROUND SERVICE OPERATIONS
     // =========================================================================
@@ -141,6 +214,10 @@ class DownloadRepository(private val context: Context) {
 
     suspend fun updateStatus(id: Int, status: String) {
         downloadDao.updateStatus(id, status)
+    }
+
+    suspend fun resetForRetry(id: Int) {
+        downloadDao.resetForRetry(id)
     }
 
     suspend fun markFailed(id: Int, errorMessage: String) {
@@ -194,7 +271,9 @@ class DownloadRepository(private val context: Context) {
                 "media_${download.id}.part",
                 "video_${download.id}.part",
                 "audio_${download.id}.part",
-                "merged_${download.id}.mp4"
+                "merged_${download.id}.mp4",
+                "hls_raw_${download.id}.ts",
+                "hls_ready_${download.id}.mp4"
             ).forEach { name ->
                 val f = java.io.File(activeDir, name)
                 if (f.exists()) f.delete()

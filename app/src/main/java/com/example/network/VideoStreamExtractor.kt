@@ -1,11 +1,16 @@
 package com.example.network
 
+import android.util.Base64
 import com.example.util.MediaMuxerHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,6 +20,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
@@ -71,9 +77,48 @@ object VideoStreamExtractor {
     private const val ANDROID_UA =
         "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip"
 
+    /**
+     * Thread-safe in-memory session CookieJar shared between VideoStreamExtractor and DownloadService
+     * so sites/CDNs that issue session cookies on page load allow the subsequent video/HLS download.
+     */
+    val sharedCookieJar: CookieJar = object : CookieJar {
+        private val store = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            val hostKey = url.host.lowercase()
+            val list = store.getOrPut(hostKey) { mutableListOf() }
+            synchronized(list) {
+                for (c in cookies) {
+                    list.removeAll { it.name == c.name && it.path == c.path }
+                    if (c.expiresAt > System.currentTimeMillis()) {
+                        list.add(c)
+                    }
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            val host = url.host.lowercase()
+            val matched = mutableListOf<Cookie>()
+            store.forEach { (domain, cookies) ->
+                if (host == domain || host.endsWith(".$domain")) {
+                    synchronized(cookies) {
+                        cookies.removeAll { it.expiresAt <= now }
+                        matched.addAll(cookies.filter { it.matches(url) })
+                    }
+                }
+            }
+            return matched
+        }
+    }
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(12, 3, TimeUnit.MINUTES))
+        .cookieJar(sharedCookieJar)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -177,8 +222,15 @@ object VideoStreamExtractor {
                 )
             }
 
-            // 3. Scrape webpage HTML / OpenGraph / embedded JSON / iframes / HLS streams (Chrome pages, cricket sites, blogs)
-            val scrapedResult = scrapeWebPageMedia(cleanUrl, detectedShort)
+            // 2b. Dedicated fast platform extractors (Twitter/X, TikTok, Reddit, Vimeo, Dailymotion)
+            val platformResult = extractDedicatedSocialPlatform(cleanUrl, detectedShort)
+            if (platformResult != null && platformResult.formats.isNotEmpty()) {
+                return@withContext ExtractionResult.Success(platformResult)
+            }
+
+            // 3. Scrape webpage HTML / OpenGraph / JSON-LD / Base64 / iframes / HLS (Mobile UA, then Desktop UA fallback)
+            val scrapedResult = scrapeWebPageMedia(cleanUrl, detectedShort, userAgent = MOBILE_UA)
+                ?: scrapeWebPageMedia(cleanUrl, detectedShort, userAgent = DESKTOP_UA)
             if (scrapedResult != null && scrapedResult.formats.isNotEmpty()) {
                 return@withContext ExtractionResult.Success(scrapedResult)
             }
@@ -674,10 +726,25 @@ object VideoStreamExtractor {
 
             val combinedStreams = parseArray(streamingData.optJSONArray("formats"), combined = true)
             val adaptiveStreams = parseArray(streamingData.optJSONArray("adaptiveFormats"), combined = false)
+            val hlsManifestUrl = streamingData.optString("hlsManifestUrl", "")
 
             // Verify at least one stream URL actually allows Range download (catches HTTP 403 immediately!)
             val testStreamUrl = combinedStreams.firstOrNull()?.url ?: adaptiveStreams.firstOrNull()?.url
             if (testStreamUrl == null || !verifyStreamPlayable(testStreamUrl, cfg.userAgent)) {
+                if (hlsManifestUrl.startsWith("http")) {
+                    val hlsFormats = parseHlsPlaylistToOptions(hlsManifestUrl, originalUrl, cfg.userAgent)
+                    if (hlsFormats.isNotEmpty()) {
+                        return ParsedVideoMetadata(
+                            title = title,
+                            duration = durationStr,
+                            thumbnailUrl = thumbUrl,
+                            mediaType = "Video",
+                            sourceUrl = originalUrl,
+                            isShort = isShort,
+                            formats = hlsFormats
+                        )
+                    }
+                }
                 return null
             }
 
@@ -1233,20 +1300,219 @@ object VideoStreamExtractor {
         }
     }
 
+    private suspend fun extractDedicatedSocialPlatform(
+        url: String,
+        detectedShort: Boolean
+    ): ParsedVideoMetadata? {
+        val lower = url.lowercase()
+        return try {
+            when {
+                lower.contains("twitter.com/") || lower.contains("x.com/") -> {
+                    val m = Pattern.compile("(?:twitter\\.com|x\\.com)/([^/]+)/status/(\\d+)", Pattern.CASE_INSENSITIVE).matcher(url)
+                    if (m.find()) {
+                        val apiUrl = "https://api.vxtwitter.com/${m.group(1)}/status/${m.group(2)}"
+                        val req = Request.Builder().url(apiUrl).header("User-Agent", DESKTOP_UA).build()
+                        val resp = client.newCall(req).execute()
+                        val body = resp.body?.string()
+                        resp.close()
+                        if (resp.isSuccessful && !body.isNullOrBlank()) {
+                            val json = JSONObject(body)
+                            val title = json.optString("text", "").take(90).ifBlank { "X Video" }
+                            val mediaArr = json.optJSONArray("media_extended") ?: JSONArray()
+                            val opts = mutableListOf<MediaFormatOption>()
+                            var thumb = ""
+                            for (i in 0 until mediaArr.length()) {
+                                val item = mediaArr.optJSONObject(i) ?: continue
+                                val type = item.optString("type", "")
+                                if (type == "video" || type == "gif") {
+                                    val mUrl = item.optString("url", "")
+                                    if (thumb.isBlank()) thumb = item.optString("thumbnail_url", "")
+                                    if (mUrl.startsWith("http")) {
+                                        val probe = probeMediaUrl(mUrl, DESKTOP_UA, url)
+                                        val bytes = probe?.contentLength ?: -1L
+                                        opts.add(
+                                            MediaFormatOption(
+                                                label = "HD MP4 Video${if (opts.isNotEmpty()) " #${opts.size + 1}" else ""}",
+                                                fileType = "Video",
+                                                ext = "mp4",
+                                                sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
+                                                sizeBytes = bytes,
+                                                downloadUrl = mUrl,
+                                                mimeType = "video/mp4",
+                                                isCombined = true,
+                                                requestUserAgent = DESKTOP_UA
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            if (opts.isNotEmpty()) {
+                                return ParsedVideoMetadata(title, "--:--", thumb, "Video", url, detectedShort, opts)
+                            }
+                        }
+                    }
+                    null
+                }
+
+                lower.contains("tiktok.com/") -> {
+                    val apiUrl = "https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1"
+                    val req = Request.Builder().url(apiUrl).header("User-Agent", DESKTOP_UA).build()
+                    val resp = client.newCall(req).execute()
+                    val body = resp.body?.string()
+                    resp.close()
+                    if (resp.isSuccessful && !body.isNullOrBlank()) {
+                        val root = JSONObject(body)
+                        val data = root.optJSONObject("data")
+                        if (data != null) {
+                            val title = data.optString("title", "").ifBlank { "TikTok Video" }
+                            val thumb = data.optString("cover", "")
+                            val dur = formatDurationSeconds(data.optLong("duration", 0L))
+                            val opts = mutableListOf<MediaFormatOption>()
+                            val hdPlay = data.optString("hdplay", "")
+                            val play = data.optString("play", "")
+                            val music = data.optString("music", "")
+                            if (hdPlay.startsWith("http")) {
+                                val bytes = data.optLong("hd_size", -1L).let { if (it > 0) it else (probeMediaUrl(hdPlay, DESKTOP_UA)?.contentLength ?: -1L) }
+                                opts.add(MediaFormatOption("HD MP4 (No Watermark)", "Video", "mp4", MediaMuxerHelper.formatByteSize(bytes), bytes, hdPlay, mimeType = "video/mp4", requestUserAgent = DESKTOP_UA))
+                            }
+                            if (play.startsWith("http") && play != hdPlay) {
+                                val bytes = data.optLong("size", -1L).let { if (it > 0) it else (probeMediaUrl(play, DESKTOP_UA)?.contentLength ?: -1L) }
+                                opts.add(MediaFormatOption("Standard MP4 (No Watermark)", "Video", "mp4", MediaMuxerHelper.formatByteSize(bytes), bytes, play, mimeType = "video/mp4", requestUserAgent = DESKTOP_UA))
+                            }
+                            if (music.startsWith("http")) {
+                                val bytes = probeMediaUrl(music, DESKTOP_UA)?.contentLength ?: -1L
+                                opts.add(MediaFormatOption("Original Audio (MP3)", "Audio", "mp3", MediaMuxerHelper.formatByteSize(bytes), bytes, music, mimeType = "audio/mpeg", requestUserAgent = DESKTOP_UA))
+                            }
+                            if (opts.isNotEmpty()) {
+                                return ParsedVideoMetadata(title, dur, thumb, "Video", url, true, opts)
+                            }
+                        }
+                    }
+                    null
+                }
+
+                lower.contains("reddit.com/") && lower.contains("/comments/") -> {
+                    val jsonUrl = url.substringBefore("?").trimEnd('/') + ".json"
+                    val req = Request.Builder().url(jsonUrl).header("User-Agent", "android:velo.downloader:v1.0").build()
+                    val resp = client.newCall(req).execute()
+                    val body = resp.body?.string()
+                    resp.close()
+                    if (resp.isSuccessful && !body.isNullOrBlank()) {
+                        val arr = JSONArray(body)
+                        val post = arr.optJSONObject(0)?.optJSONObject("data")?.optJSONArray("children")
+                            ?.optJSONObject(0)?.optJSONObject("data")
+                        val title = post?.optString("title", "Reddit Video") ?: "Reddit Video"
+                        val thumb = post?.optString("thumbnail", "")?.takeIf { it.startsWith("http") } ?: ""
+                        val redditVideo = post?.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+                            ?: post?.optJSONObject("media")?.optJSONObject("reddit_video")
+                        if (redditVideo != null) {
+                            val opts = mutableListOf<MediaFormatOption>()
+                            val hls = redditVideo.optString("hls_url", "").replace("&amp;", "&")
+                            val fallback = redditVideo.optString("fallback_url", "").replace("&amp;", "&")
+                            if (hls.startsWith("http")) {
+                                opts += parseHlsPlaylistToOptions(hls, url, DESKTOP_UA)
+                            }
+                            if (fallback.startsWith("http")) {
+                                val bytes = probeMediaUrl(fallback, DESKTOP_UA, url)?.contentLength ?: -1L
+                                val height = redditVideo.optInt("height", 720)
+                                opts.add(MediaFormatOption("${height}p MP4 (Direct)", "Video", "mp4", MediaMuxerHelper.formatByteSize(bytes), bytes, fallback, mimeType = "video/mp4", requestUserAgent = DESKTOP_UA))
+                            }
+                            if (opts.isNotEmpty()) {
+                                return ParsedVideoMetadata(title, formatDurationSeconds(redditVideo.optLong("duration", 0L)), thumb, "Video", url, detectedShort, opts)
+                            }
+                        }
+                    }
+                    null
+                }
+
+                lower.contains("vimeo.com/") -> {
+                    val m = Pattern.compile("vimeo\\.com/(?:video/)?(\\d+)").matcher(url)
+                    if (m.find()) {
+                        val cfgUrl = "https://player.vimeo.com/video/${m.group(1)}/config"
+                        val req = Request.Builder().url(cfgUrl).header("User-Agent", DESKTOP_UA).header("Referer", "https://vimeo.com/").build()
+                        val resp = client.newCall(req).execute()
+                        val body = resp.body?.string()
+                        resp.close()
+                        if (resp.isSuccessful && !body.isNullOrBlank()) {
+                            val json = JSONObject(body)
+                            val video = json.optJSONObject("video")
+                            val title = video?.optString("title", "Vimeo Video") ?: "Vimeo Video"
+                            val dur = formatDurationSeconds(video?.optLong("duration", 0L) ?: 0L)
+                            val thumb = video?.optJSONObject("thumbs")?.optString("base", "") ?: ""
+                            val prog = json.optJSONObject("request")?.optJSONObject("files")?.optJSONArray("progressive")
+                            val opts = mutableListOf<MediaFormatOption>()
+                            if (prog != null) {
+                                for (i in 0 until prog.length()) {
+                                    val p = prog.optJSONObject(i) ?: continue
+                                    val pUrl = p.optString("url", "")
+                                    val q = p.optString("quality", "${p.optInt("height", 720)}p")
+                                    if (pUrl.startsWith("http")) {
+                                        val bytes = probeMediaUrl(pUrl, DESKTOP_UA, url)?.contentLength ?: -1L
+                                        opts.add(MediaFormatOption("$q MP4 (Vimeo Direct)", "Video", "mp4", MediaMuxerHelper.formatByteSize(bytes), bytes, pUrl, mimeType = "video/mp4", requestUserAgent = DESKTOP_UA))
+                                    }
+                                }
+                            }
+                            if (opts.isNotEmpty()) {
+                                return ParsedVideoMetadata(title, dur, thumb, "Video", url, detectedShort, opts.sortedByDescending { it.sizeBytes })
+                            }
+                        }
+                    }
+                    null
+                }
+
+                lower.contains("dailymotion.com/video/") || lower.contains("dai.ly/") -> {
+                    val m = Pattern.compile("(?:dailymotion\\.com/video/|dai\\.ly/)([a-zA-Z0-9]+)").matcher(url)
+                    if (m.find()) {
+                        val metaUrl = "https://www.dailymotion.com/player/metadata/video/${m.group(1)}"
+                        val req = Request.Builder().url(metaUrl).header("User-Agent", DESKTOP_UA).build()
+                        val resp = client.newCall(req).execute()
+                        val body = resp.body?.string()
+                        resp.close()
+                        if (resp.isSuccessful && !body.isNullOrBlank()) {
+                            val json = JSONObject(body)
+                            val title = json.optString("title", "Dailymotion Video")
+                            val dur = formatDurationSeconds(json.optLong("duration", 0L))
+                            val thumb = json.optJSONObject("posters")?.optString("720", "") ?: ""
+                            val autoArr = json.optJSONObject("qualities")?.optJSONArray("auto")
+                            val hlsUrl = autoArr?.optJSONObject(0)?.optString("url", "") ?: ""
+                            if (hlsUrl.startsWith("http")) {
+                                val opts = parseHlsPlaylistToOptions(hlsUrl, url, DESKTOP_UA)
+                                if (opts.isNotEmpty()) {
+                                    return ParsedVideoMetadata(title, dur, thumb, "Video", url, detectedShort, opts)
+                                }
+                            }
+                        }
+                    }
+                    null
+                }
+
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private suspend fun scrapeWebPageMedia(
         url: String,
         detectedShort: Boolean,
         refererUrl: String = "",
-        depth: Int = 0
+        depth: Int = 0,
+        userAgent: String = MOBILE_UA
     ): ParsedVideoMetadata? = coroutineScope {
         try {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", MOBILE_UA)
+                .header("User-Agent", userAgent)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .apply {
-                    if (refererUrl.startsWith("http")) header("Referer", refererUrl)
+                    if (refererUrl.startsWith("http")) {
+                        header("Referer", refererUrl)
+                        refererUrl.toHttpUrlOrNull()?.let { r ->
+                            header("Origin", "${r.scheme}://${r.host}")
+                        }
+                    }
                 }
                 .build()
             val resp = client.newCall(req).execute()
@@ -1352,26 +1618,74 @@ object VideoStreamExtractor {
                 }
             }
 
+            // 4b. URL-encoded media links inside query params (?url=https%3A%2F%2F...m3u8)
+            val encodedMatcher = Pattern.compile(
+                "(https?%3A%2F%2F[^\"'\\s<>&]+\\.(?:m3u8|mp4|m4a|mp3|webm|mkv|mov)(?:%3F[^\"'\\s<>&]*)?)",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(html)
+            var encCount = 0
+            while (encodedMatcher.find() && encCount < 6) {
+                try {
+                    val decoded = URLDecoder.decode(encodedMatcher.group(1), "UTF-8")
+                    resolveCandidate(decoded)?.let { u ->
+                        candidateUrls.add(u to "Embedded Stream")
+                        encCount++
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // 4c. Base64-encoded stream URLs inside atob("...") (common on cricket/sports sites)
+            val atobMatcher = Pattern.compile("atob\\([\"']([A-Za-z0-9+/=]{20,600})[\"']\\)").matcher(html)
+            var atobCount = 0
+            while (atobMatcher.find() && atobCount < 6) {
+                try {
+                    val decoded = String(Base64.decode(atobMatcher.group(1), Base64.DEFAULT), Charsets.UTF_8).trim()
+                    if (decoded.startsWith("http") && (isHlsUrl(decoded) || hasExplicitMediaExtension(decoded))) {
+                        resolveCandidate(decoded)?.let { u ->
+                            candidateUrls.add(u to "Player Stream")
+                            atobCount++
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // 4d. Direct <a href="...mp4/mkv/mp3"> download links
+            val anchorMatcher = Pattern.compile(
+                "<a[^>]+href=[\"']([^\"']+\\.(?:mp4|mkv|webm|mov|mp3|m4a|m3u8)(?:\\?[^\"']*)?)[\"']",
+                Pattern.CASE_INSENSITIVE
+            ).matcher(html)
+            var anchorCount = 0
+            while (anchorMatcher.find() && anchorCount < 6) {
+                resolveCandidate(anchorMatcher.group(1))?.let { u ->
+                    candidateUrls.add(u to "Direct Download Link")
+                    anchorCount++
+                }
+            }
+
             if (candidateUrls.isNotEmpty()) {
                 val resolvedOptions = mutableListOf<MediaFormatOption>()
                 val hlsSeen = mutableSetOf<String>()
 
-                // Handle HLS candidates first
-                for ((candUrl, _) in candidateUrls.filter { isHlsUrl(it.first) }.take(3)) {
-                    if (hlsSeen.add(candUrl)) {
-                        resolvedOptions += parseHlsPlaylistToOptions(candUrl, finalUrl, MOBILE_UA)
-                    }
-                }
+                // Handle HLS candidates in parallel for speed
+                val hlsParsed = candidateUrls
+                    .filter { isHlsUrl(it.first) }
+                    .map { it.first }
+                    .filter { hlsSeen.add(it) }
+                    .take(3)
+                    .map { candUrl ->
+                        async { parseHlsPlaylistToOptions(candUrl, finalUrl, userAgent) }
+                    }.awaitAll().flatten()
+                resolvedOptions += hlsParsed
 
                 // Probe direct non-HLS media candidates in parallel
                 val directProbed = candidateUrls
                     .filterNot { isHlsUrl(it.first) }
-                    .take(6)
+                    .take(8)
                     .map { (candidateUrl, labelHint) ->
                         async {
-                            val probe = probeMediaUrl(candidateUrl, MOBILE_UA, finalUrl)
+                            val probe = probeMediaUrl(candidateUrl, userAgent, finalUrl)
                             if (probe != null && isHlsMime(probe.mimeType, probe.finalUrl)) {
-                                parseHlsPlaylistToOptions(probe.finalUrl, finalUrl, MOBILE_UA)
+                                parseHlsPlaylistToOptions(probe.finalUrl, finalUrl, userAgent)
                             } else if (probe != null && !probe.mimeType.startsWith("text/html") && !probe.mimeType.contains("javascript")) {
                                 val isAudio = probe.mimeType.startsWith("audio/") ||
                                     candidateUrl.substringBefore("?").lowercase().let { it.endsWith(".mp3") || it.endsWith(".m4a") }
@@ -1388,7 +1702,7 @@ object VideoStreamExtractor {
                                         downloadUrl = probe.finalUrl,
                                         mimeType = probe.mimeType,
                                         isCombined = true,
-                                        requestUserAgent = MOBILE_UA
+                                        requestUserAgent = userAgent
                                     )
                                 )
                             } else emptyList()
@@ -1424,22 +1738,24 @@ object VideoStreamExtractor {
                 }
             }
 
-            // 6. Follow embedded player <iframe> sources (depth < 2)
-            if (depth < 2) {
+            // 6. Follow embedded player <iframe> sources (depth < 3)
+            if (depth < 3) {
                 val iframePattern = Pattern.compile(
                     "<iframe[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']",
                     Pattern.CASE_INSENSITIVE
                 )
                 val iframeMatcher = iframePattern.matcher(html)
                 val iframeUrls = mutableListOf<String>()
-                while (iframeMatcher.find() && iframeUrls.size < 3) {
+                while (iframeMatcher.find() && iframeUrls.size < 4) {
                     val iframeUrl = resolveCandidate(iframeMatcher.group(1)) ?: continue
                     val lower = iframeUrl.lowercase()
                     if (lower.contains("googletagmanager") ||
                         lower.contains("doubleclick") ||
                         lower.contains("googlesyndication") ||
                         lower.contains("facebook.com/plugins") ||
-                        lower.contains("about:blank")
+                        lower.contains("about:blank") ||
+                        lower.contains("recaptcha") ||
+                        lower.contains("ads.")
                     ) {
                         continue
                     }
@@ -1447,11 +1763,26 @@ object VideoStreamExtractor {
                 }
 
                 for (iframeUrl in iframeUrls) {
+                    // Check if iframe URL itself carries a direct video/m3u8 query parameter
+                    val parsedIframe = iframeUrl.toHttpUrlOrNull()
+                    if (parsedIframe != null) {
+                        for (param in listOf("url", "file", "src", "video", "stream", "m3u8")) {
+                            val v = parsedIframe.queryParameter(param)
+                            if (!v.isNullOrBlank() && v.startsWith("http") && isHlsUrl(v)) {
+                                val hlsOpts = parseHlsPlaylistToOptions(v, iframeUrl, userAgent)
+                                if (hlsOpts.isNotEmpty()) {
+                                    return@coroutineScope ParsedVideoMetadata(title, "--:--", thumb, "Video", url, detectedShort, hlsOpts)
+                                }
+                            }
+                        }
+                    }
+
                     val nested = scrapeWebPageMedia(
                         url = iframeUrl,
                         detectedShort = detectedShort,
                         refererUrl = finalUrl,
-                        depth = depth + 1
+                        depth = depth + 1,
+                        userAgent = userAgent
                     )
                     if (nested != null && nested.formats.isNotEmpty()) {
                         return@coroutineScope nested.copy(
@@ -1472,7 +1803,9 @@ object VideoStreamExtractor {
     private suspend fun queryCobaltInstances(url: String, detectedShort: Boolean): ParsedVideoMetadata? {
         val endpoints = listOf(
             "https://api.cobalt.tools/",
-            "https://cobalt-api.kwiatekmiki.com/"
+            "https://cobalt-api.kwiatekmiki.com/",
+            "https://cobalt-api.meowing.de/",
+            "https://cbl.imput.net/"
         )
         for (endpoint in endpoints) {
             try {

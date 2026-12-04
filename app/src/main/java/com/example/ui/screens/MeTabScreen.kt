@@ -1,44 +1,104 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.pm.PackageInfoCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
+import com.example.R
 import com.example.ui.components.BrandPlayOrbitLogo
+import com.example.ui.components.MeAboutDialog
+import com.example.ui.components.MeClearCacheConfirmDialog
+import com.example.ui.components.MeDownloadSettingsDialog
+import com.example.ui.components.MeDownloadStats
+import com.example.ui.components.MeNeonToggleSwitch
+import com.example.ui.components.MePrivacySecurityDialog
+import com.example.ui.components.MeProfileStatsCard
+import com.example.ui.components.MePurgeDownloadsConfirmDialog
+import com.example.ui.components.MeSettingCardRow
+import com.example.ui.components.MeThemePickerDialog
+import com.example.ui.components.MeThemeSelectorPill
 import com.example.ui.components.ObsidianNeonWavesBackground
+import com.example.ui.components.VaultPasswordSetupDialog
+import com.example.ui.components.VaultUnlockDialog
+import com.example.ui.components.formatCompactBytes
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
-import com.example.ui.theme.NeonPurpleDeep
 import com.example.ui.theme.NeonVioletBright
+import com.example.util.MediaMuxerHelper
 import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MeTabScreen(
     viewModel: DownloadViewModel,
@@ -46,317 +106,264 @@ fun MeTabScreen(
 ) {
     val velo = LocalVeloColors.current
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
-    val isDarkTheme by viewModel.isDarkTheme.collectAsState()
-    var wifiOnlyEnabled by remember { mutableStateOf(false) }
-    var highSpeedEnabled by remember { mutableStateOf(true) }
-    var cacheSize by remember { mutableStateOf(getCacheSize(context)) }
-    var showClearCacheDialog by remember { mutableStateOf(false) }
-    var showAboutDialog by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
+    val allDownloads by viewModel.allDownloads.collectAsStateWithLifecycle()
+    val hasLoadedDownloads by viewModel.hasLoadedDownloads.collectAsStateWithLifecycle()
+    val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
+    val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
+    val autoSaveToGallery by viewModel.autoSaveToGallery.collectAsStateWithLifecycle()
+    val resumeEnabled by viewModel.resumeEnabled.collectAsStateWithLifecycle()
+    val wifiOnly by viewModel.wifiOnly.collectAsStateWithLifecycle()
+    val isVaultConfigured by viewModel.isVaultConfigured.collectAsStateWithLifecycle()
+
+    val appVersionInfo = remember(context) { resolveAppVersionInfo(context) }
+
+    var stats by remember { mutableStateOf(MeDownloadStats()) }
+    var cacheSizeText by remember { mutableStateOf("0 B") }
     var permissionStatus by remember { mutableStateOf(PermissionHelper.getPermissionStatus(context)) }
-    val permissionLauncher = rememberLauncherForActivityResult(
+
+    // Dialog states
+    var showThemeDialog by remember { mutableStateOf(false) }
+    var showDownloadSettingsDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showClearCacheDialog by remember { mutableStateOf(false) }
+    var showPurgeDialog by remember { mutableStateOf(false) }
+    var showVaultVerifyBeforeChange by remember { mutableStateOf(false) }
+    var showVaultSetupDialog by remember { mutableStateOf(false) }
+
+    // Refresh permissions & cache size when returning from system settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionStatus = PermissionHelper.getPermissionStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Recompute genuine download statistics & available device storage on IO
+    LaunchedEffect(allDownloads, hasLoadedDownloads) {
+        val computed = withContext(Dispatchers.IO) {
+            val completed = allDownloads.filter { it.status == "COMPLETED" }
+            val totalBytes = completed.sumOf { item ->
+                MediaMuxerHelper.resolveActualFileSize(
+                    context = context,
+                    galleryUri = item.galleryUri,
+                    filePath = item.filePath,
+                    fallbackBytes = maxOf(item.downloadedSize, item.totalSize)
+                )
+            }
+            val freeBytes = queryAvailableDeviceBytes()
+            val cacheBytes = calculateFolderSize(context.cacheDir)
+            Triple(
+                MeDownloadStats(
+                    completedCount = completed.size,
+                    totalSizeBytes = totalBytes,
+                    freeStorageBytes = freeBytes,
+                    isReady = hasLoadedDownloads
+                ),
+                formatCompactBytes(cacheBytes),
+                Unit
+            )
+        }
+        stats = computed.first
+        cacheSizeText = computed.second
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        permissionStatus = PermissionHelper.getPermissionStatus(context)
+        if (granted) {
+            viewModel.setNotificationsEnabled(true)
+            Toast.makeText(context, "Download notifications enabled", Toast.LENGTH_SHORT).show()
+        } else {
+            viewModel.setNotificationsEnabled(false)
+            Toast.makeText(
+                context,
+                "Allow notifications in Android App Settings to receive download alerts",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val multiPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         permissionStatus = PermissionHelper.getPermissionStatus(context)
         if (permissionStatus.allGranted) {
-            Toast.makeText(context, "All required permissions granted!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Permissions granted", Toast.LENGTH_SHORT).show()
         }
     }
 
-    Box(modifier = modifier.fillMaxSize()) {
+    val effectiveNotificationsOn = notificationsEnabled && permissionStatus.hasNotificationPermission
+
+    fun handleNotificationsToggle(targetEnabled: Boolean) {
+        if (targetEnabled) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !permissionStatus.hasNotificationPermission) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                viewModel.setNotificationsEnabled(true)
+                Toast.makeText(context, "Download notifications turned ON", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            viewModel.setNotificationsEnabled(false)
+            Toast.makeText(context, "Download notifications turned OFF", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val chevronTint = if (velo.isDark) Color(0xFFE7DCFF) else velo.textSecondary
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .testTag("me_tab_screen")
+    ) {
         ObsidianNeonWavesBackground()
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .widthIn(max = 600.dp)
+                .align(Alignment.TopCenter)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Me & Settings",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = velo.textPrimary
-                )
-            }
+            // 1. Top Brand Header ("Link to Video / Downloader" + circular Settings button)
+            MeTopBrandHeader(
+                onSettingsClick = {
+                    cacheSizeText = formatCompactBytes(calculateFolderSize(context.cacheDir))
+                    showDownloadSettingsDialog = true
+                }
+            )
 
+            // 2. Scrollable Profile Card & Separate Settings Rows
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                contentPadding = PaddingValues(bottom = 24.dp)
+                    .testTag("me_tab_scroll_list"),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 6.dp,
+                    bottom = 22.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // App Profile Header Card with User's Brand Logo
-                item {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .shadow(
-                                elevation = if (velo.isDark) 16.dp else 10.dp,
-                                shape = RoundedCornerShape(22.dp),
-                                ambientColor = NeonVioletBright.copy(alpha = 0.35f),
-                                spotColor = NeonMagentaBright.copy(alpha = 0.35f)
-                            ),
-                        shape = RoundedCornerShape(22.dp),
-                        color = velo.card.copy(alpha = 0.96f),
-                        border = BorderStroke(
-                            1.2.dp,
-                            Brush.horizontalGradient(
-                                listOf(NeonMagentaBright, velo.border, NeonPurpleDeep)
-                            )
-                        )
+                // Hero Profile + Real Download Statistics Card
+                item(key = "profile_stats") {
+                    MeProfileStatsCard(stats = stats)
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+
+                // App Theme Row
+                item(key = "setting_theme") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.Palette,
+                        title = stringResource(R.string.me_setting_theme_title),
+                        subtitle = stringResource(R.string.me_setting_theme_desc),
+                        onClick = { showThemeDialog = true },
+                        modifier = Modifier.testTag("me_row_app_theme")
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            BrandPlayOrbitLogo(modifier = Modifier.size(62.dp))
-
-                            Column {
-                                Text(
-                                    text = "Velo Downloader",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = velo.textPrimary
-                                )
-                                Text(
-                                    text = "Real-Time Media & Gallery Engine",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = velo.textSecondary
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                listOf(NeonMagentaBright, NeonPurpleDeep)
-                                            )
-                                        )
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = "GALLERY & RANGE RESUME",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Appearance Section (Dark Neon / Light Mode Toggle)
-                item {
-                    Text(
-                        text = "Appearance & Theme",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = velo.accentPrimary,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
-                }
-
-                item {
-                    NeonSettingsCard {
-                        SettingSwitchRow(
-                            icon = if (isDarkTheme) Icons.Default.DarkMode else Icons.Default.LightMode,
-                            title = "Light Theme",
-                            subtitle = if (isDarkTheme) {
-                                "Currently using Obsidian Neon Dark mode"
-                            } else {
-                                "Currently using Pearl Lavender Light mode"
-                            },
-                            checked = !isDarkTheme,
-                            testTagName = "settings_light_theme_switch",
-                            onCheckedChange = { enableLight ->
-                                viewModel.setDarkTheme(!enableLight)
-                            }
+                        MeThemeSelectorPill(
+                            isDarkTheme = isDarkTheme,
+                            onClick = { showThemeDialog = true },
+                            modifier = Modifier.testTag("me_theme_selector_pill")
                         )
                     }
                 }
 
-                // Permissions Section
-                item {
-                    Text(
-                        text = "Storage & App Permissions",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = velo.accentPrimary,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
-                }
-
-                item {
-                    NeonSettingsCard {
-                        SettingActionRow(
-                            icon = Icons.Default.PermMedia,
-                            title = "Gallery & Media Storage Access",
-                            trailingText = if (permissionStatus.hasStoragePermission) "Granted" else "Tap to Grant",
-                            trailingHighlight = if (permissionStatus.hasStoragePermission) velo.success else velo.accentPrimary,
-                            testTagName = "settings_storage_permission_row",
-                            onClick = {
-                                val storagePerms = PermissionHelper.getRequiredStoragePermissions().toTypedArray()
-                                permissionLauncher.launch(storagePerms)
-                            }
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = velo.border.copy(alpha = 0.25f)
-                        )
-
-                        SettingActionRow(
-                            icon = Icons.Default.Notifications,
-                            title = "Background Download Notifications",
-                            trailingText = if (permissionStatus.hasNotificationPermission) "Granted" else "Tap to Grant",
-                            trailingHighlight = if (permissionStatus.hasNotificationPermission) velo.success else velo.accentPrimary,
-                            testTagName = "settings_notification_permission_row",
-                            onClick = {
-                                val all = PermissionHelper.getAllRequiredRuntimePermissions()
-                                permissionLauncher.launch(all)
-                            }
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = velo.border.copy(alpha = 0.25f)
-                        )
-
-                        SettingActionRow(
-                            icon = Icons.Default.Settings,
-                            title = "Open Android App Permissions",
-                            trailingText = "System Settings",
-                            testTagName = "settings_open_system_permissions",
-                            onClick = { PermissionHelper.openAppSettings(context) }
+                // Notifications Row
+                item(key = "setting_notifications") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.Notifications,
+                        title = stringResource(R.string.me_setting_notifications_title),
+                        subtitle = stringResource(R.string.me_setting_notifications_desc),
+                        onClick = { handleNotificationsToggle(!effectiveNotificationsOn) },
+                        modifier = Modifier.testTag("me_row_notifications")
+                    ) {
+                        MeNeonToggleSwitch(
+                            checked = effectiveNotificationsOn,
+                            onCheckedChange = { handleNotificationsToggle(it) },
+                            modifier = Modifier.testTag("me_notifications_switch")
                         )
                     }
                 }
 
-                // Download Configurations Section
-                item {
-                    Text(
-                        text = "Download Preferences",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = velo.accentPrimary,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
-                }
-
-                item {
-                    NeonSettingsCard {
-                        SettingSwitchRow(
-                            icon = Icons.Default.Speed,
-                            title = "Resume Interrupted Transfers",
-                            subtitle = "Uses HTTP Byte-Range headers to pause & resume downloads",
-                            checked = highSpeedEnabled,
-                            onCheckedChange = { highSpeedEnabled = it }
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = velo.border.copy(alpha = 0.25f)
-                        )
-
-                        SettingSwitchRow(
-                            icon = Icons.Default.Wifi,
-                            title = "Prefer Wi-Fi Networks",
-                            subtitle = "Save mobile data while downloading large HD videos",
-                            checked = wifiOnlyEnabled,
-                            onCheckedChange = { wifiOnlyEnabled = it }
+                // Privacy & Security Row
+                item(key = "setting_privacy") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.VerifiedUser,
+                        title = stringResource(R.string.me_setting_privacy_title),
+                        subtitle = stringResource(R.string.me_setting_privacy_desc),
+                        onClick = {
+                            permissionStatus = PermissionHelper.getPermissionStatus(context)
+                            cacheSizeText = formatCompactBytes(calculateFolderSize(context.cacheDir))
+                            showPrivacyDialog = true
+                        },
+                        modifier = Modifier.testTag("me_row_privacy_security")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = chevronTint,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
 
-                // Storage & Maintenance Section
-                item {
-                    Text(
-                        text = "Storage & Cache",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = velo.accentPrimary,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
-                }
-
-                item {
-                    NeonSettingsCard {
-                        SettingActionRow(
-                            icon = Icons.Default.CleaningServices,
-                            title = "Clear Cache & Temp Files",
-                            trailingText = cacheSize,
-                            testTagName = "settings_clear_cache_row",
-                            onClick = { showClearCacheDialog = true }
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = velo.border.copy(alpha = 0.25f)
-                        )
-
-                        SettingActionRow(
-                            icon = Icons.Default.DeleteForever,
-                            title = "Purge All Downloaded Records",
-                            trailingText = "Database Reset",
-                            trailingHighlight = velo.error,
-                            testTagName = "settings_purge_downloads_row",
-                            onClick = {
-                                viewModel.clearAllDownloads()
-                                Toast.makeText(context, "Downloads wiped cleanly", Toast.LENGTH_SHORT).show()
-                            }
+                // Rate Us Row
+                item(key = "setting_rate") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.Star,
+                        title = stringResource(R.string.me_setting_rate_title),
+                        subtitle = stringResource(R.string.me_setting_rate_desc),
+                        onClick = { openStoreForRating(context) },
+                        modifier = Modifier.testTag("me_row_rate_us")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = chevronTint,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
 
-                // Information & Help
-                item {
-                    Text(
-                        text = "Application Info",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = velo.accentPrimary,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp)
-                    )
+                // Share App Row
+                item(key = "setting_share") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.Share,
+                        title = stringResource(R.string.me_setting_share_title),
+                        subtitle = stringResource(R.string.me_setting_share_desc),
+                        onClick = { shareApplication(context) },
+                        modifier = Modifier.testTag("me_row_share_app")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = chevronTint,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
-                item {
-                    NeonSettingsCard {
-                        SettingActionRow(
-                            icon = Icons.Default.Info,
-                            title = "About Velo Downloader",
-                            trailingText = "v1.0.0",
-                            testTagName = "settings_about_row",
-                            onClick = { showAboutDialog = true }
-                        )
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                            color = velo.border.copy(alpha = 0.25f)
-                        )
-
-                        SettingActionRow(
-                            icon = Icons.Default.Share,
-                            title = "Copy App Information",
-                            trailingText = "Clipboard",
-                            testTagName = "settings_share_row",
-                            onClick = {
-                                clipboardManager.setText(
-                                    AnnotatedString("Velo Downloader - Real-time video & audio downloader with direct Gallery saving")
-                                )
-                                Toast.makeText(context, "App info copied to clipboard", Toast.LENGTH_SHORT).show()
-                            }
+                // About App Row (real dynamic versionName)
+                item(key = "setting_about") {
+                    MeSettingCardRow(
+                        icon = Icons.Rounded.Info,
+                        title = stringResource(R.string.me_setting_about_title),
+                        subtitle = stringResource(R.string.me_version_format, appVersionInfo.versionName),
+                        onClick = { showAboutDialog = true },
+                        modifier = Modifier.testTag("me_row_about_app")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = chevronTint,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
@@ -364,211 +371,337 @@ fun MeTabScreen(
         }
     }
 
+    // Dialogs
+    if (showThemeDialog) {
+        MeThemePickerDialog(
+            isDarkTheme = isDarkTheme,
+            onSelectDark = { dark -> viewModel.setDarkTheme(dark) },
+            onDismiss = { showThemeDialog = false }
+        )
+    }
+
+    if (showDownloadSettingsDialog) {
+        MeDownloadSettingsDialog(
+            autoSaveToGallery = autoSaveToGallery,
+            resumeEnabled = resumeEnabled,
+            wifiOnly = wifiOnly,
+            cacheSizeText = cacheSizeText,
+            onToggleAutoSave = { enabled ->
+                viewModel.setAutoSaveToGallery(enabled)
+                Toast.makeText(
+                    context,
+                    if (enabled) "Auto-Save to Gallery ON" else "Auto-Save to Gallery OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onToggleResume = { viewModel.setResumeEnabled(it) },
+            onToggleWifiOnly = { viewModel.setWifiOnly(it) },
+            onClearCacheClick = {
+                showDownloadSettingsDialog = false
+                showClearCacheDialog = true
+            },
+            onPurgeDownloadsClick = {
+                showDownloadSettingsDialog = false
+                showPurgeDialog = true
+            },
+            onDismiss = { showDownloadSettingsDialog = false }
+        )
+    }
+
+    if (showPrivacyDialog) {
+        MePrivacySecurityDialog(
+            isVaultConfigured = isVaultConfigured,
+            autoSaveToGallery = autoSaveToGallery,
+            permissionStatus = permissionStatus,
+            cacheSizeText = cacheSizeText,
+            onSetupOrChangeVault = {
+                showPrivacyDialog = false
+                if (isVaultConfigured) {
+                    showVaultVerifyBeforeChange = true
+                } else {
+                    showVaultSetupDialog = true
+                }
+            },
+            onToggleAutoSave = { enabled ->
+                viewModel.setAutoSaveToGallery(enabled)
+                Toast.makeText(
+                    context,
+                    if (enabled) "Auto-Save to Gallery ON" else "Auto-Save to Gallery OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onRequestStoragePermission = {
+                val perms = PermissionHelper.getRequiredStoragePermissions().toTypedArray()
+                multiPermissionLauncher.launch(perms)
+            },
+            onRequestNotificationPermission = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    Toast.makeText(context, "Notifications permission is already granted", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onOpenSystemSettings = {
+                PermissionHelper.openAppSettings(context)
+            },
+            onClearCacheClick = {
+                showPrivacyDialog = false
+                showClearCacheDialog = true
+            },
+            onDismiss = { showPrivacyDialog = false }
+        )
+    }
+
+    if (showVaultVerifyBeforeChange) {
+        VaultUnlockDialog(
+            title = "Verify Vault Password",
+            subtitle = "Enter your current Private Vault password to update security credentials.",
+            confirmLabel = "Verify",
+            verifyPrimary = { viewModel.verifyVaultPrimaryPassword(it) },
+            onResetWithBackup = { backup, newPrimary ->
+                val ok = viewModel.resetVaultPasswordWithBackup(backup, newPrimary)
+                if (ok) {
+                    Toast.makeText(context, "Vault password reset successfully", Toast.LENGTH_SHORT).show()
+                }
+                ok
+            },
+            onSuccess = {
+                showVaultVerifyBeforeChange = false
+                showVaultSetupDialog = true
+            },
+            onDismiss = { showVaultVerifyBeforeChange = false }
+        )
+    }
+
+    if (showVaultSetupDialog) {
+        VaultPasswordSetupDialog(
+            isChanging = isVaultConfigured,
+            onSave = { primary, backup ->
+                viewModel.setupVaultPasswords(primary, backup)
+                showVaultSetupDialog = false
+                Toast.makeText(
+                    context,
+                    if (isVaultConfigured) "Private Vault password updated" else "Private Vault password set",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = { showVaultSetupDialog = false }
+        )
+    }
+
     if (showClearCacheDialog) {
-        AlertDialog(
-            onDismissRequest = { showClearCacheDialog = false },
-            containerColor = velo.surface,
-            title = { Text("Clear Temporary Cache", fontWeight = FontWeight.Bold, color = velo.textPrimary) },
-            text = {
-                Text(
-                    "This will remove temporary thumbnails and caches. Your saved Gallery and Music files will not be affected.",
-                    color = velo.textSecondary
-                )
+        MeClearCacheConfirmDialog(
+            cacheSizeText = cacheSizeText,
+            onConfirm = {
+                runCatching { context.cacheDir.deleteRecursively() }
+                cacheSizeText = formatCompactBytes(calculateFolderSize(context.cacheDir))
+                showClearCacheDialog = false
+                Toast.makeText(context, "Cache cleared", Toast.LENGTH_SHORT).show()
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        try {
-                            context.cacheDir.deleteRecursively()
-                            cacheSize = getCacheSize(context)
-                            Toast.makeText(context, "Cache wiped successfully", Toast.LENGTH_SHORT).show()
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                        showClearCacheDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = velo.accentPrimary)
-                ) {
-                    Text("Clear", color = Color.White)
-                }
+            onDismiss = { showClearCacheDialog = false }
+        )
+    }
+
+    if (showPurgeDialog) {
+        MePurgeDownloadsConfirmDialog(
+            onConfirm = {
+                viewModel.clearAllDownloads()
+                showPurgeDialog = false
+                Toast.makeText(context, "Public downloads cleared", Toast.LENGTH_SHORT).show()
             },
-            dismissButton = {
-                TextButton(onClick = { showClearCacheDialog = false }) {
-                    Text("Cancel", color = velo.textSecondary)
-                }
-            }
+            onDismiss = { showPurgeDialog = false }
         )
     }
 
     if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            containerColor = velo.surface,
-            title = { Text("About Velo Downloader", fontWeight = FontWeight.Bold, color = velo.textPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Velo Downloader extracts real video and audio streams with exact MB sizes and saves completed media directly to your device Gallery and Music library.",
-                        color = velo.textSecondary
-                    )
-                    Text(
-                        "Supports OkHttp background transfers, HTTP Range pause/resume, and automatic video+audio muxing.",
-                        color = velo.textSecondary
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showAboutDialog = false }) {
-                    Text("Done", color = velo.accentPrimary, fontWeight = FontWeight.Bold)
-                }
-            }
+        MeAboutDialog(
+            versionName = appVersionInfo.versionName,
+            versionCode = appVersionInfo.versionCode,
+            packageName = context.packageName,
+            onDismiss = { showAboutDialog = false }
         )
     }
 }
 
 @Composable
-private fun NeonSettingsCard(content: @Composable ColumnScope.() -> Unit) {
-    val velo = LocalVeloColors.current
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = velo.card.copy(alpha = 0.95f),
-        border = BorderStroke(1.dp, velo.border.copy(alpha = 0.52f))
-    ) {
-        Column(modifier = Modifier.fillMaxWidth(), content = content)
-    }
-}
-
-@Composable
-fun SettingSwitchRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    testTagName: String = "",
-    onCheckedChange: (Boolean) -> Unit
+private fun MeTopBrandHeader(
+    onSettingsClick: () -> Unit
 ) {
     val velo = LocalVeloColors.current
+    val linkToText = stringResource(R.string.me_brand_link_to)
+    val videoText = stringResource(R.string.me_brand_video)
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = 48.dp)
-            .clickable { onCheckedChange(!checked) }
-            .then(if (testTagName.isNotEmpty()) Modifier.testTag(testTagName) else Modifier)
-            .padding(16.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(velo.elevated),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = velo.accentPrimary,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Bold,
-                color = velo.textPrimary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = velo.textSecondary
-            )
-        }
-
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = velo.accentPrimary,
-                uncheckedThumbColor = velo.textSecondary,
-                uncheckedTrackColor = velo.elevated,
-                uncheckedBorderColor = velo.border.copy(alpha = 0.55f)
-            )
-        )
-    }
-}
-
-@Composable
-fun SettingActionRow(
-    icon: ImageVector,
-    title: String,
-    trailingText: String,
-    trailingHighlight: Color? = null,
-    testTagName: String = "",
-    onClick: () -> Unit
-) {
-    val velo = LocalVeloColors.current
-    val highlight = trailingHighlight ?: velo.accentPrimary
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 48.dp)
-            .clickable { onClick() }
-            .then(if (testTagName.isNotEmpty()) Modifier.testTag(testTagName) else Modifier)
-            .padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(velo.elevated),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = velo.accentPrimary,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = velo.textPrimary,
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.weight(1f)
-        )
+        ) {
+            BrandPlayOrbitLogo(modifier = Modifier.size(58.dp))
 
-        Text(
-            text = trailingText,
-            style = MaterialTheme.typography.labelMedium,
-            color = highlight,
-            fontWeight = FontWeight.SemiBold
-        )
+            Column {
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(
+                            SpanStyle(
+                                color = velo.textPrimary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 25.sp
+                            )
+                        ) {
+                            append(linkToText)
+                        }
+                        withStyle(
+                            SpanStyle(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(NeonMagentaBright, Color(0xFFC538FF))
+                                ),
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 25.sp
+                            )
+                        ) {
+                            append(videoText)
+                        }
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = stringResource(R.string.me_brand_downloader),
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.2.sp,
+                    color = velo.textPrimary.copy(alpha = 0.92f),
+                    maxLines = 1
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .size(46.dp)
+                .testTag("me_settings_button")
+                .shadow(
+                    elevation = if (velo.isDark) 12.dp else 6.dp,
+                    shape = CircleShape,
+                    ambientColor = NeonVioletBright.copy(alpha = 0.55f),
+                    spotColor = NeonVioletBright.copy(alpha = 0.55f)
+                )
+                .clip(CircleShape)
+                .background(
+                    if (velo.isDark) Color(0xFF1A0B33).copy(alpha = 0.88f)
+                    else velo.card.copy(alpha = 0.95f)
+                )
+                .border(
+                    width = 1.2.dp,
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            NeonMagentaBright.copy(alpha = 0.72f),
+                            NeonVioletBright.copy(alpha = 0.85f)
+                        )
+                    ),
+                    shape = CircleShape
+                )
+                .clickable(onClick = onSettingsClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Settings,
+                contentDescription = stringResource(R.string.me_settings_button_cd),
+                tint = if (velo.isDark) Color.White else velo.textPrimary,
+                modifier = Modifier.size(23.dp)
+            )
+        }
     }
 }
 
-private fun getCacheSize(context: Context): String {
-    return try {
-        val size = getFolderSize(context.cacheDir)
-        val mb = size / (1024 * 1024)
-        if (mb > 0) "$mb MB" else "${size / 1024} KB"
+private data class AppVersionInfo(
+    val versionName: String,
+    val versionCode: Long
+)
+
+private fun resolveAppVersionInfo(context: Context): AppVersionInfo {
+    val pkgInfo = runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0)
+    }.getOrNull()
+    val resolvedName = pkgInfo?.versionName?.takeIf { it.isNotBlank() }
+        ?: BuildConfig.VERSION_NAME.takeIf { it.isNotBlank() }
+        ?: "—"
+    val resolvedCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) }
+        ?: BuildConfig.VERSION_CODE.toLong()
+    return AppVersionInfo(versionName = resolvedName, versionCode = resolvedCode)
+}
+
+private fun queryAvailableDeviceBytes(): Long? {
+    return runCatching {
+        StatFs(Environment.getDataDirectory().path).availableBytes
+    }.getOrNull()?.takeIf { it >= 0L }
+}
+
+private fun calculateFolderSize(dir: File?): Long {
+    if (dir == null || !dir.exists()) return 0L
+    var total = 0L
+    dir.listFiles()?.forEach { child ->
+        total += if (child.isDirectory) calculateFolderSize(child) else child.length()
+    }
+    return total
+}
+
+private fun shareApplication(context: Context) {
+    val appName = context.getString(R.string.app_name)
+    val storeUrl = "https://play.google.com/store/apps/details?id=${context.packageName}"
+    val subject = context.getString(R.string.me_share_subject, appName)
+    val body = context.getString(R.string.me_share_body, appName, storeUrl)
+
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_TEXT, body)
+    }
+    val chooser = Intent.createChooser(
+        shareIntent,
+        context.getString(R.string.me_share_chooser_title, appName)
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(chooser)
     } catch (_: Exception) {
-        "0 KB"
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText(appName, body))
+        Toast.makeText(context, "Share link copied to clipboard", Toast.LENGTH_SHORT).show()
     }
 }
 
-private fun getFolderSize(dir: File): Long {
-    var size = 0L
-    dir.listFiles()?.forEach { file ->
-        size += if (file.isDirectory) getFolderSize(file) else file.length()
+private fun openStoreForRating(context: Context) {
+    val marketIntent = Intent(
+        Intent.ACTION_VIEW,
+        Uri.parse("market://details?id=${context.packageName}")
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    return size
+    try {
+        context.startActivity(marketIntent)
+    } catch (_: ActivityNotFoundException) {
+        val webIntent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("https://play.google.com/store/apps/details?id=${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        try {
+            context.startActivity(webIntent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "No store app available on this device", Toast.LENGTH_SHORT).show()
+        }
+    } catch (_: Exception) {
+        Toast.makeText(context, "Unable to open store listing", Toast.LENGTH_SHORT).show()
+    }
 }

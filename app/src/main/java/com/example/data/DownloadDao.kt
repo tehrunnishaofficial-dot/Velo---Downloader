@@ -28,7 +28,16 @@ interface DownloadDao {
     @Update
     suspend fun updateDownload(download: DownloadEntity)
 
-    @Query("UPDATE downloads SET downloadedSize = :downloadedSize, totalSize = :totalSize, progress = :progress, status = :status, speedText = :speedText, errorMessage = '' WHERE id = :id")
+    @Query(
+        "UPDATE downloads SET " +
+            "downloadedSize = CASE WHEN status = 'COMPLETED' THEN downloadedSize WHEN :downloadedSize > downloadedSize THEN :downloadedSize ELSE downloadedSize END, " +
+            "totalSize = CASE WHEN status = 'COMPLETED' THEN totalSize WHEN :totalSize > totalSize THEN :totalSize ELSE totalSize END, " +
+            "progress = CASE WHEN status = 'COMPLETED' THEN 100 WHEN :progress > progress THEN :progress ELSE progress END, " +
+            "status = CASE WHEN status = 'COMPLETED' THEN 'COMPLETED' ELSE :status END, " +
+            "speedText = CASE WHEN status = 'COMPLETED' THEN '' ELSE :speedText END, " +
+            "errorMessage = '' " +
+            "WHERE id = :id"
+    )
     suspend fun updateProgress(
         id: Int,
         downloadedSize: Long,
@@ -38,7 +47,13 @@ interface DownloadDao {
         speedText: String
     )
 
-    @Query("UPDATE downloads SET status = :status, speedText = '' WHERE id = :id")
+    @Query("UPDATE downloads SET downloadedSize = 0, progress = 0, status = 'DOWNLOADING', speedText = 'Restarting...', errorMessage = '' WHERE id = :id AND status != 'COMPLETED'")
+    suspend fun resetForRetry(id: Int)
+
+    @Query("UPDATE downloads SET galleryUri = :galleryUri, filePath = :filePath WHERE id = :id")
+    suspend fun updateMediaLocation(id: Int, galleryUri: String, filePath: String)
+
+    @Query("UPDATE downloads SET status = :status, speedText = '' WHERE id = :id AND status != 'COMPLETED'")
     suspend fun updateStatus(id: Int, status: String)
 
     @Query("UPDATE downloads SET status = 'FAILED', speedText = '', errorMessage = :errorMessage WHERE id = :id")
@@ -55,6 +70,12 @@ interface DownloadDao {
 
     @Query("UPDATE downloads SET isPrivate = :isPrivate, galleryUri = :galleryUri, filePath = :filePath WHERE id = :id")
     suspend fun updatePrivacy(id: Int, isPrivate: Boolean, galleryUri: String, filePath: String)
+
+    @Query("UPDATE downloads SET title = :title, galleryUri = :galleryUri, filePath = :filePath WHERE id = :id")
+    suspend fun renameDownload(id: Int, title: String, galleryUri: String, filePath: String)
+
+    @Query("UPDATE downloads SET duration = :duration WHERE id = :id")
+    suspend fun updateDuration(id: Int, duration: String)
 
     @Delete
     suspend fun deleteDownload(download: DownloadEntity)

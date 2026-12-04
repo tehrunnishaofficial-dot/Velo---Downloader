@@ -204,42 +204,34 @@ fun VaultPasswordSetupDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    VeloNeonSecondaryButton(
+                        text = "Cancel",
                         onClick = onDismiss,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text("Cancel", color = velo.textSecondary, fontWeight = FontWeight.SemiBold)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .weight(1.2f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Brush.horizontalGradient(listOf(NeonMagentaBright, NeonPurpleDeep)))
-                            .clickable {
-                                val p = primary.trim()
-                                val c = confirmPrimary.trim()
-                                val b = backup.trim()
-                                when {
-                                    p.length < 4 -> errorMsg = "Primary password must be at least 4 characters."
-                                    p != c -> errorMsg = "Primary passwords do not match."
-                                    b.length < 4 -> errorMsg = "Backup password must be at least 4 characters."
-                                    b == p -> errorMsg = "Backup password must be different from Primary password."
-                                    else -> onSave(p, b)
-                                }
+                        tint = velo.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    VeloNeonButton(
+                        text = if (pendingHideTitle != null) "Save & Hide" else "Save Password",
+                        icon = Icons.Default.Lock,
+                        fontSize = 13.sp,
+                        horizontalPadding = 12.dp,
+                        glowElevation = 12.dp,
+                        onClick = {
+                            val p = primary.trim()
+                            val c = confirmPrimary.trim()
+                            val b = backup.trim()
+                            when {
+                                p.length < 4 -> errorMsg = "Primary password must be at least 4 characters."
+                                p != c -> errorMsg = "Primary passwords do not match."
+                                b.length < 4 -> errorMsg = "Backup password must be at least 4 characters."
+                                b == p -> errorMsg = "Backup password must be different from Primary password."
+                                else -> onSave(p, b)
                             }
-                            .testTag("vault_setup_save_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (pendingHideTitle != null) "Save & Hide" else "Save Password",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                        },
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .testTag("vault_setup_save_button")
+                    )
                 }
             }
         }
@@ -434,50 +426,42 @@ fun VaultUnlockDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    VeloNeonSecondaryButton(
+                        text = "Cancel",
                         onClick = onDismiss,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Text("Cancel", color = velo.textSecondary, fontWeight = FontWeight.SemiBold)
-                    }
+                        tint = velo.textSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1.2f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Brush.horizontalGradient(listOf(NeonMagentaBright, NeonPurpleDeep)))
-                            .clickable {
-                                if (!isRecoveryMode) {
-                                    if (verifyPrimary(passwordInput.trim())) {
-                                        onSuccess()
-                                    } else {
-                                        errorMsg = "Incorrect Primary Password."
-                                    }
+                    VeloNeonButton(
+                        text = if (isRecoveryMode) "Reset & Continue" else confirmLabel,
+                        icon = if (isRecoveryMode) Icons.Default.Key else Icons.Default.LockOpen,
+                        fontSize = 13.sp,
+                        horizontalPadding = 12.dp,
+                        glowElevation = 12.dp,
+                        onClick = {
+                            if (!isRecoveryMode) {
+                                if (verifyPrimary(passwordInput.trim())) {
+                                    onSuccess()
                                 } else {
-                                    val b = backupInput.trim()
-                                    val np = newPrimaryInput.trim()
-                                    when {
-                                        b.isBlank() -> errorMsg = "Enter your Backup Password."
-                                        np.length < 4 -> errorMsg = "New password must be at least 4 characters."
-                                        np == b -> errorMsg = "New primary password should differ from backup password."
-                                        onResetWithBackup(b, np) -> onSuccess()
-                                        else -> errorMsg = "Incorrect Backup Recovery Password."
-                                    }
+                                    errorMsg = "Incorrect Primary Password."
+                                }
+                            } else {
+                                val b = backupInput.trim()
+                                val np = newPrimaryInput.trim()
+                                when {
+                                    b.isBlank() -> errorMsg = "Enter your Backup Password."
+                                    np.length < 4 -> errorMsg = "New password must be at least 4 characters."
+                                    np == b -> errorMsg = "New primary password should differ from backup password."
+                                    onResetWithBackup(b, np) -> onSuccess()
+                                    else -> errorMsg = "Incorrect Backup Recovery Password."
                                 }
                             }
-                            .testTag("vault_unlock_confirm_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = if (isRecoveryMode) "Reset & Continue" else confirmLabel,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                        },
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .testTag("vault_unlock_confirm_button")
+                    )
                 }
             }
         }
@@ -487,6 +471,8 @@ fun VaultUnlockDialog(
 @Composable
 fun LongPressVideoOptionsDialog(
     download: DownloadEntity,
+    showSaveToGallery: Boolean = false,
+    onSaveToGallery: () -> Unit = {},
     onPlay: () -> Unit,
     onHideToVault: () -> Unit,
     onOpenInGallery: () -> Unit,
@@ -623,6 +609,19 @@ fun LongPressVideoOptionsDialog(
                     }
                 }
 
+                if (showSaveToGallery) {
+                    LongPressActionRow(
+                        icon = Icons.Default.PhotoLibrary,
+                        title = "Save to Gallery",
+                        tint = velo.success,
+                        testTag = "long_press_save_gallery_button",
+                        onClick = {
+                            onDismiss()
+                            onSaveToGallery()
+                        }
+                    )
+                }
+
                 LongPressActionRow(
                     icon = Icons.Default.PlayArrow,
                     title = "Play Full Screen",
@@ -636,7 +635,7 @@ fun LongPressVideoOptionsDialog(
 
                 LongPressActionRow(
                     icon = Icons.Default.OpenInNew,
-                    title = if (isVideo) "Open in Gallery / Player" else "Open in Music Player",
+                    title = if (isVideo) "Open in External Player" else "Open in Music Player",
                     tint = velo.textPrimary,
                     testTag = "long_press_open_button",
                     onClick = {
@@ -801,49 +800,27 @@ fun PrivateVaultScreen(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        IconButton(
+                        VeloNeonIconButton(
+                            icon = Icons.Default.Key,
+                            contentDescription = "Change passwords",
                             onClick = onChangePasswords,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("vault_change_password_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = "Change passwords",
-                                tint = velo.accentSecondary
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(24.dp))
-                                .background(velo.elevated)
-                                .border(1.dp, NeonMagentaBright.copy(alpha = 0.55f), RoundedCornerShape(24.dp))
-                                .clickable(onClick = onLockAndExit)
-                                .padding(horizontal = 14.dp)
-                                .testTag("vault_lock_exit_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = null,
-                                    tint = velo.accentPrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "Lock",
-                                    color = velo.textPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp
-                                )
-                            }
-                        }
+                            size = 42.dp,
+                            iconSize = 20.dp,
+                            filled = false,
+                            modifier = Modifier.testTag("vault_change_password_button")
+                        )
+                        VeloNeonButton(
+                            text = "Lock",
+                            icon = Icons.Default.Lock,
+                            onClick = onLockAndExit,
+                            minHeight = 48.dp,
+                            fontSize = 13.sp,
+                            horizontalPadding = 14.dp,
+                            glowElevation = 10.dp,
+                            modifier = Modifier.testTag("vault_lock_exit_button")
+                        )
                     }
                 }
 
@@ -855,21 +832,31 @@ fun PrivateVaultScreen(
                 ) {
                     itemsIndexed(filters) { idx, label ->
                         val selected = selectedFilter == idx
+                        val chipShape = RoundedCornerShape(24.dp)
                         Box(
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
-                                .clip(RoundedCornerShape(24.dp))
-                                .background(
+                                .then(
                                     if (selected) {
-                                        Brush.horizontalGradient(listOf(NeonMagentaBright, NeonVioletBright, NeonPurpleDeep))
-                                    } else {
-                                        Brush.horizontalGradient(listOf(velo.card, velo.card))
-                                    }
+                                        Modifier.shadow(
+                                            elevation = 10.dp,
+                                            shape = chipShape,
+                                            ambientColor = NeonMagentaBright.copy(alpha = 0.65f),
+                                            spotColor = NeonMagentaBright.copy(alpha = 0.65f)
+                                        )
+                                    } else Modifier
                                 )
-                                .border(
-                                    1.dp,
-                                    if (selected) Color.White.copy(alpha = 0.3f) else velo.border.copy(alpha = 0.45f),
-                                    RoundedCornerShape(24.dp)
+                                .clip(chipShape)
+                                .background(
+                                    if (selected) VeloPrimaryGradientBrush
+                                    else Brush.horizontalGradient(listOf(velo.card, velo.card))
+                                )
+                                .then(
+                                    if (selected) {
+                                        Modifier.border(1.dp, VeloSpecularRimBrush, chipShape)
+                                    } else {
+                                        Modifier.border(1.dp, velo.border.copy(alpha = 0.5f), chipShape)
+                                    }
                                 )
                                 .clickable { selectedFilter = idx }
                                 .padding(horizontal = 18.dp),
@@ -1063,29 +1050,29 @@ private fun PrivateVaultMediaCard(
                 }
             }
 
-            IconButton(
-                onClick = onUnhide,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("vault_unhide_button_${download.id}")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.LockOpen,
+                VeloNeonIconButton(
+                    icon = Icons.Default.LockOpen,
                     contentDescription = "Restore to Gallery",
-                    tint = velo.success
+                    onClick = onUnhide,
+                    size = 40.dp,
+                    iconSize = 19.dp,
+                    filled = true,
+                    modifier = Modifier.testTag("vault_unhide_button_${download.id}")
                 )
-            }
 
-            IconButton(
-                onClick = onDelete,
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .testTag("vault_delete_button_${download.id}")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Delete,
+                VeloNeonIconButton(
+                    icon = Icons.Default.Delete,
                     contentDescription = "Delete permanently",
-                    tint = velo.error
+                    onClick = onDelete,
+                    size = 40.dp,
+                    iconSize = 19.dp,
+                    isDanger = true,
+                    filled = false,
+                    modifier = Modifier.testTag("vault_delete_button_${download.id}")
                 )
             }
         }

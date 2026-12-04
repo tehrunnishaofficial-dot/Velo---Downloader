@@ -42,3 +42,19 @@ val LightSuccessGreen = Color(0xFF129E69)
 
 val VeloCoral = NeonMagentaBright
 val VeloCoralSoft = Color(0xFF3A1047)
+
+// Futuristic Glassmorphism Bottom Navigation Bar Tokens
+val NavGlassObsidianTop = Color(0xFF0D0420)
+val NavGlassObsidianMid = Color(0xFF04010B)
+val NavGlassObsidianBottom = Color(0xFF110529)
+val NavGlassLightModeTop = Color(0xFF15082E)
+val NavGlassLightModeMid = Color(0xFF0A0318)
+val NavGlassPillTopLeft = Color(0xFFF35CFF)
+val NavGlassPillMidHigh = Color(0xFFBB2BFF)
+val NavGlassPillMidLow = Color(0xFF7B19FF)
+val NavGlassPillBottomRight = Color(0xFF4B10E6)
+val NavGlassRimLavender = Color(0xFFE6B8FF)
+val NavGlassRimMagenta = Color(0xFFF06BFF)
+val NavGlassRimViolet = Color(0xFF7E2BFF)
+val NavGlassInactiveTint = Color(0xFFD1C9EA)
+
