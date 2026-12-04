@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.network.MediaFormatOption
+import com.example.network.VideoStreamExtractor
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
@@ -233,6 +234,7 @@ fun FormatSelectionBottomSheet(
 
                     val videoOptions = data.formats.filter { it.fileType == "Video" }
                     val audioOptions = data.formats.filter { it.fileType == "Audio" }
+                    val showAudioFirst = data.mediaType.equals("Audio", ignoreCase = true)
 
                     LazyColumn(
                         modifier = Modifier
@@ -240,6 +242,34 @@ fun FormatSelectionBottomSheet(
                             .heightIn(max = 390.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        if (showAudioFirst && audioOptions.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = if (autoSaveToGallery) {
+                                        "Audio Formats (Auto-saves to Music)"
+                                    } else {
+                                        "Audio Formats (Saves inside App only)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = velo.accentSecondary,
+                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                )
+                            }
+                            itemsIndexed(audioOptions) { index, option ->
+                                FormatOptionRow(
+                                    option = option,
+                                    testTagName = "format_option_audio_$index"
+                                ) {
+                                    if (!hasSelectedFormat) {
+                                        hasSelectedFormat = true
+                                        viewModel.startDownload(context, option)
+                                        onFormatSelected()
+                                    }
+                                }
+                            }
+                        }
+
                         if (videoOptions.isNotEmpty()) {
                             item {
                                 Text(
@@ -251,7 +281,10 @@ fun FormatSelectionBottomSheet(
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
                                     color = velo.accentPrimary,
-                                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                    modifier = Modifier.padding(
+                                        top = if (showAudioFirst && audioOptions.isNotEmpty()) 10.dp else 4.dp,
+                                        bottom = 2.dp
+                                    )
                                 )
                             }
                             itemsIndexed(videoOptions) { index, option ->
@@ -268,7 +301,7 @@ fun FormatSelectionBottomSheet(
                             }
                         }
 
-                        if (audioOptions.isNotEmpty()) {
+                        if (!showAudioFirst && audioOptions.isNotEmpty()) {
                             item {
                                 Text(
                                     text = if (autoSaveToGallery) {
@@ -379,6 +412,18 @@ fun FormatOptionRow(
                             ) {
                                 Text(
                                     text = "Auto-Mux Audio",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = velo.accentSecondary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        } else if (!isVideo && option.audioStreamUrl == VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = velo.accentSecondary.copy(alpha = 0.18f)
+                            ) {
+                                Text(
+                                    text = "Auto-Extract Audio",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = velo.accentSecondary,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)

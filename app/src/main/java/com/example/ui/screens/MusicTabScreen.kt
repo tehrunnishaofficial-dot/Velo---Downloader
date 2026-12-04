@@ -76,6 +76,7 @@ import com.example.ui.components.VeloNeonIconButton
 import com.example.ui.components.VeloNeonSecondaryButton
 import com.example.ui.components.VeloPrimaryGradientBrush
 import com.example.ui.components.VeloSpecularRimBrush
+import com.example.ui.theme.LocalBottomNavClearance
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
@@ -428,6 +429,8 @@ fun MusicTabScreen(
 
     val previewSongs = remember(songs) { songs.take(6) }
 
+    val bottomNavClearance = LocalBottomNavClearance.current
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -440,7 +443,7 @@ fun MusicTabScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(top = 12.dp, bottom = 14.dp),
+                .padding(top = 12.dp, bottom = 14.dp + bottomNavClearance),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // 1. Top Brand Header matching reference ("Link to Video / Downloader" + circular Settings icon)
@@ -1597,9 +1600,10 @@ private fun AllMusicLibraryOverlay(
                     )
                 }
             } else {
+                val overlayBottomClearance = LocalBottomNavClearance.current
                 LazyColumn(
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(bottom = 14.dp)
+                    contentPadding = PaddingValues(bottom = 14.dp + overlayBottomClearance)
                 ) {
                     itemsIndexed(filtered, key = { _, s -> s.uniqueKey }) { idx, song ->
                         val isCurrent = activeSongKey == song.uniqueKey

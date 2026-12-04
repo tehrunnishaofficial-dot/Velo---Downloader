@@ -68,6 +68,7 @@ import com.example.ui.components.VaultPasswordSetupDialog
 import com.example.ui.components.VaultUnlockDialog
 import com.example.ui.components.VeloNeonButton
 import com.example.ui.components.VeloNeonSecondaryButton
+import com.example.ui.theme.LocalBottomNavClearance
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
@@ -85,6 +86,7 @@ fun DownloadManagerScreen(
     modifier: Modifier = Modifier
 ) {
     val velo = LocalVeloColors.current
+    val bottomNavClearance = LocalBottomNavClearance.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
@@ -677,7 +679,8 @@ fun DownloadManagerScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .verticalScroll(rememberScrollState()),
+                                .verticalScroll(rememberScrollState())
+                                .padding(bottom = bottomNavClearance),
                             contentAlignment = Alignment.Center
                         ) {
                             FileEmptyFolderState(
@@ -707,7 +710,7 @@ fun DownloadManagerScreen(
                                 start = 16.dp,
                                 end = 16.dp,
                                 top = 4.dp,
-                                bottom = if (activeAudioPlayback != null) 144.dp else 18.dp
+                                bottom = (if (activeAudioPlayback != null) 144.dp else 18.dp) + bottomNavClearance
                             ),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -771,7 +774,9 @@ fun DownloadManagerScreen(
             visible = activeAudioPlayback != null,
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
             exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = bottomNavClearance)
         ) {
             activeAudioPlayback?.let { audioItem ->
                 FloatingAudioPlayer(

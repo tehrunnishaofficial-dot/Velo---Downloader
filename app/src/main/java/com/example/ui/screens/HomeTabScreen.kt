@@ -56,6 +56,7 @@ import com.example.network.VideoStreamExtractor
 import com.example.ui.components.AnimatedNeonPhoneHero
 import com.example.ui.components.BrandPlayOrbitLogo
 import com.example.ui.components.ObsidianNeonWavesBackground
+import com.example.ui.theme.LocalBottomNavClearance
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
@@ -109,10 +110,16 @@ fun HomeTabScreen(
 
     val looksLikeUrl: (String) -> Boolean = { raw ->
         val t = raw.trim().lowercase()
-        t.startsWith("http://") ||
-            t.startsWith("https://") ||
+        t.contains("http://") ||
+            t.contains("https://") ||
             t.contains("youtube.com") ||
             t.contains("youtu.be") ||
+            t.contains("soundcloud.com") ||
+            t.contains("bandcamp.com") ||
+            t.contains("spotify.com") ||
+            t.contains("jiosaavn.com") ||
+            t.contains("drive.google.com") ||
+            t.contains("dropbox.com") ||
             t.contains("instagram.com") ||
             t.contains("tiktok.com") ||
             t.contains("facebook.com") ||
@@ -147,6 +154,8 @@ fun HomeTabScreen(
         }
     }
 
+    val bottomNavClearance = LocalBottomNavClearance.current
+
     Box(modifier = modifier.fillMaxSize()) {
         ObsidianNeonWavesBackground()
 
@@ -156,7 +165,7 @@ fun HomeTabScreen(
                 .statusBarsPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
-                .padding(top = 18.dp, bottom = 24.dp),
+                .padding(top = 18.dp, bottom = 24.dp + bottomNavClearance),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Top Brand Row matching reference layout ("Link to Video" / "Downloader")

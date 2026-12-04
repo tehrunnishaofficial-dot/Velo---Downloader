@@ -320,7 +320,7 @@ class DownloadService : Service() {
                             val workDir = getWorkingDir()
                             val videoPart = File(workDir, "video_$downloadId.part")
                             val videoDoneMarker = File(workDir, "video_$downloadId.done")
-                            val keepVideo = refreshed.audioStreamUrl.isNotBlank() &&
+                            val keepVideo = refreshed.audioStreamUrl.startsWith("http") &&
                                 videoDoneMarker.exists() && videoPart.exists() && videoPart.length() > 0L
                             if (!keepVideo) {
                                 cleanupTempPartsOnly(downloadId)
@@ -384,12 +384,45 @@ class DownloadService : Service() {
             when (val res = VideoStreamExtractor.extract(download.sourceUrl)) {
                 is ExtractionResult.Success -> {
                     val formats = res.metadata.formats
-                    val sameType = formats.filter { it.fileType == download.mediaType }
-                    val picked = sameType.firstOrNull {
-                        it.label.equals(download.formatLabel, ignoreCase = true)
-                    } ?: sameType.firstOrNull {
-                        it.isCombined
-                    } ?: sameType.firstOrNull() ?: formats.firstOrNull()
+                    val sameType = formats.filter { it.fileType.equals(download.mediaType, ignoreCase = true) }
+                    val isAudioDownload = download.mediaType.equals("Audio", ignoreCase = true)
+
+                    val picked: com.example.network.MediaFormatOption? = if (isAudioDownload) {
+                        val directAudioFresh = sameType.firstOrNull {
+                            it.audioStreamUrl != VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER &&
+                                it.downloadUrl != download.downloadUrl
+                        }
+                        val extractAudioFresh = sameType.firstOrNull {
+                            it.audioStreamUrl == VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER &&
+                                it.downloadUrl != download.downloadUrl
+                        }
+                        val combinedVideoFallback = formats
+                            .filter { it.fileType.equals("Video", ignoreCase = true) && it.isCombined && it.downloadUrl != download.downloadUrl }
+                            .minByOrNull { if (it.sizeBytes > 0L) it.sizeBytes else Long.MAX_VALUE }
+                            ?.copy(
+                                label = "M4A Audio (Auto-Extract)",
+                                ext = "m4a",
+                                fileType = "Audio",
+                                mimeType = "audio/mp4",
+                                isCombined = false,
+                                audioStreamUrl = VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER
+                            )
+                        directAudioFresh
+                            ?: extractAudioFresh
+                            ?: combinedVideoFallback
+                            ?: sameType.firstOrNull { it.downloadUrl != download.downloadUrl }
+                    } else {
+                        sameType.firstOrNull {
+                            it.label.equals(download.formatLabel, ignoreCase = true) &&
+                                (it.downloadUrl != download.downloadUrl || it.audioStreamUrl != download.audioStreamUrl)
+                        } ?: sameType.firstOrNull {
+                            it.isCombined && it.downloadUrl != download.downloadUrl
+                        } ?: sameType.firstOrNull {
+                            it.downloadUrl != download.downloadUrl || it.audioStreamUrl != download.audioStreamUrl
+                        } ?: formats.firstOrNull {
+                            it.downloadUrl != download.downloadUrl
+                        }
+                    }
 
                     if (picked != null) {
                         repository.updateStreamUrls(
@@ -401,7 +434,8 @@ class DownloadService : Service() {
                         download.copy(
                             downloadUrl = picked.downloadUrl,
                             audioStreamUrl = picked.audioStreamUrl,
-                            requestUserAgent = picked.requestUserAgent
+                            requestUserAgent = picked.requestUserAgent,
+                            mimeType = picked.mimeType.ifBlank { download.mimeType }
                         )
                     } else null
                 }
@@ -450,11 +484,17 @@ class DownloadService : Service() {
 
     private suspend fun executeRealDownload(download: DownloadEntity) {
         val workDir = getWorkingDir()
-        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
+        val isExtractAudio = download.audioStreamUrl == VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER
+        val isVideo = !isExtractAudio &&
+            !download.mediaType.equals("Audio", ignoreCase = true) &&
+            (download.mediaType.equals("Video", ignoreCase = true) || download.mimeType.startsWith("video/"))
         var ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
             .lowercase()
             .ifBlank { if (isVideo) "mp4" else "m4a" }
         var effectiveMime = download.mimeType
+            .substringBefore(";")
+            .trim()
+            .ifBlank { if (isVideo) "video/mp4" else "audio/mp4" }
         val allowResume = repository.getResumeEnabled()
 
         val urlClean = download.downloadUrl.substringBefore("?").substringBefore("#").lowercase()
@@ -463,14 +503,22 @@ class DownloadService : Service() {
             download.downloadUrl.contains(".m3u8", ignoreCase = true) ||
             download.mimeType.contains("mpegurl", ignoreCase = true)
 
-        val finalReadyFile: File
+        var finalReadyFile: File
 
         if (isHlsByUrlOrMime) {
             val (hlsFile, hlsExt) = executeHlsDownload(download, workDir, preFetchedBody = null)
             finalReadyFile = hlsFile
             ext = hlsExt
-            effectiveMime = if (hlsExt == "ts") "video/mp2t" else "video/mp4"
-        } else if (download.audioStreamUrl.isNotBlank()) {
+            effectiveMime = when (hlsExt) {
+                "mp3" -> "audio/mpeg"
+                "m4a" -> "audio/mp4"
+                "aac" -> "audio/aac"
+                "ogg", "opus" -> "audio/ogg"
+                "webm" -> if (isVideo) "video/webm" else "audio/webm"
+                "ts" -> "video/mp2t"
+                else -> "video/mp4"
+            }
+        } else if (download.audioStreamUrl.isNotBlank() && !isExtractAudio) {
             // Download video & audio IN PARALLEL for up to 2x speed and ZERO backwards progress jumps!
             val videoPart = File(workDir, "video_${download.id}.part")
             val videoDone = File(workDir, "video_${download.id}.done")
@@ -611,8 +659,9 @@ class DownloadService : Service() {
                             val speed = formatSpeed((bytesInWindow / elapsedSec).toLong())
                             val dl = bytesAtomic.get()
                             val tot = totalAtomic.get()
+                            val maxPct = if (isExtractAudio) 93 else 97
                             val pct = if (tot > 0L) {
-                                ((dl * 97L) / tot).toInt().coerceIn(1, 97)
+                                ((dl * maxPct.toLong()) / tot).toInt().coerceIn(1, maxPct)
                             } else 1
                             reportMonotonicProgress(
                                 downloadId = download.id,
@@ -641,9 +690,18 @@ class DownloadService : Service() {
             if (hlsFallback != null) {
                 finalReadyFile = hlsFallback.first
                 ext = hlsFallback.second
-                effectiveMime = if (ext == "ts") "video/mp2t" else "video/mp4"
+                effectiveMime = when (ext) {
+                    "mp3" -> "audio/mpeg"
+                    "m4a" -> "audio/mp4"
+                    "aac" -> "audio/aac"
+                    "ogg", "opus" -> "audio/ogg"
+                    "webm" -> if (isVideo) "video/webm" else "audio/webm"
+                    "ts" -> "video/mp2t"
+                    else -> "video/mp4"
+                }
             } else {
-                val tempRenamed = File(workDir, "ready_${download.id}.$ext")
+                val stagingExt = if (isExtractAudio) "mp4" else ext
+                val tempRenamed = File(workDir, "ready_${download.id}.$stagingExt")
                 if (tempRenamed.exists()) tempRenamed.delete()
                 if (!singlePart.renameTo(tempRenamed)) {
                     singlePart.copyTo(tempRenamed, overwrite = true)
@@ -655,11 +713,56 @@ class DownloadService : Service() {
 
         ensureNotPausedOrCancelled(download.id)
 
+        // Losslessly extract audio track when user requested video-to-audio OR an Audio download arrived in a video container
+        if (!isVideo && (isExtractAudio || ext == "mp4" || ext == "ts" || MediaMuxerHelper.hasVideoTrack(finalReadyFile))) {
+            val rawSize = finalReadyFile.length()
+            if (rawSize > 0L) {
+                val needsExtract = isExtractAudio || MediaMuxerHelper.hasVideoTrack(finalReadyFile)
+                if (needsExtract || ext == "ts") {
+                    reportMonotonicProgress(
+                        downloadId = download.id,
+                        title = download.title,
+                        downloadedBytes = rawSize,
+                        totalBytes = rawSize,
+                        candidateProgress = 96,
+                        status = "MERGING",
+                        speedText = "Extracting audio..."
+                    )
+                    val extracted = MediaMuxerHelper.extractAudioTrackToFile(
+                        sourceVideoFile = finalReadyFile,
+                        outputDir = workDir,
+                        baseName = "audio_extracted_${download.id}"
+                    )
+                    if (extracted != null && extracted.first.exists() && extracted.first.length() > 0L) {
+                        val (audioFile, audioExt, audioMime) = extracted
+                        try { finalReadyFile.delete() } catch (_: Exception) {}
+                        finalReadyFile = audioFile
+                        ext = audioExt
+                        effectiveMime = audioMime
+                    } else if (isExtractAudio) {
+                        throw IOException("No compatible audio track found in this video")
+                    }
+                } else if (ext == "mp4") {
+                    // Audio-only MP4 container -> save as .m4a for universal Android music player compatibility
+                    val m4aRenamed = File(workDir, "audio_only_${download.id}.m4a")
+                    if (m4aRenamed.exists()) m4aRenamed.delete()
+                    if (finalReadyFile.renameTo(m4aRenamed)) {
+                        finalReadyFile = m4aRenamed
+                        ext = "m4a"
+                        effectiveMime = "audio/mp4"
+                    }
+                }
+            }
+        }
+
+        ensureNotPausedOrCancelled(download.id)
+
         val finalSize = finalReadyFile.length()
         if (finalSize <= 0L) {
             throw IOException("Downloaded file is empty")
         }
 
+        effectiveMime = effectiveMime.substringBefore(";").trim()
         val autoSaveGallery = repository.getAutoSaveToGallery()
         reportMonotonicProgress(
             downloadId = download.id,
@@ -668,7 +771,11 @@ class DownloadService : Service() {
             totalBytes = finalSize,
             candidateProgress = 99,
             status = "DOWNLOADING",
-            speedText = if (autoSaveGallery) "Saving to Gallery..." else "Finalizing...",
+            speedText = if (autoSaveGallery) {
+                if (isVideo) "Saving to Gallery..." else "Saving to Music..."
+            } else {
+                "Finalizing..."
+            },
             notify = false
         )
 
@@ -812,7 +919,7 @@ class DownloadService : Service() {
                 }
 
                 if (contentType.contains("text/html") && body.contentLength() in 1L..512_000L) {
-                    throw HttpBlockedException(403, "Server returned HTML webpage instead of video stream")
+                    throw HttpBlockedException(403, "Server returned HTML webpage instead of media stream")
                 }
 
                 val isPartial = resp.code == 206
@@ -1169,6 +1276,31 @@ class DownloadService : Service() {
             hlsDir.deleteRecursively()
             Pair(mp4Out, "mp4")
         } else {
+            val isAudioTarget = download.mediaType.equals("Audio", ignoreCase = true) ||
+                download.audioStreamUrl == VideoStreamExtractor.EXTRACT_AUDIO_FROM_VIDEO_MARKER
+            val firstSegPath = segments.firstOrNull()?.url?.substringBefore("?")?.substringBefore("#")?.lowercase().orEmpty()
+            val firstSegFile = File(hlsDir, String.format("seg_%05d.bin", 0))
+            val detectedRawAudioExt = if (isAudioTarget) {
+                detectRawAudioSegmentExtension(firstSegPath, firstSegFile)
+            } else {
+                null
+            }
+
+            if (detectedRawAudioExt != null) {
+                val audioOut = File(workDir, "hls_audio_${download.id}.$detectedRawAudioExt")
+                if (audioOut.exists()) audioOut.delete()
+                FileOutputStream(audioOut).use { out ->
+                    for (seg in segments) {
+                        val segFile = File(hlsDir, String.format("seg_%05d.bin", seg.index))
+                        if (segFile.exists()) {
+                            FileInputStream(segFile).use { inp -> inp.copyTo(out, STREAM_BUFFER_SIZE) }
+                        }
+                    }
+                }
+                hlsDir.deleteRecursively()
+                return Pair(audioOut, detectedRawAudioExt)
+            }
+
             val rawTs = File(workDir, "hls_raw_${download.id}.ts")
             if (rawTs.exists()) rawTs.delete()
             FileOutputStream(rawTs).use { out ->
@@ -1180,6 +1312,27 @@ class DownloadService : Service() {
                 }
             }
             hlsDir.deleteRecursively()
+
+            if (isAudioTarget) {
+                reportMonotonicProgress(
+                    downloadId = download.id,
+                    title = download.title,
+                    downloadedBytes = rawTs.length(),
+                    totalBytes = rawTs.length(),
+                    candidateProgress = 96,
+                    status = "MERGING",
+                    speedText = "Extracting audio..."
+                )
+                val extracted = MediaMuxerHelper.extractAudioTrackToFile(
+                    sourceVideoFile = rawTs,
+                    outputDir = workDir,
+                    baseName = "hls_audio_${download.id}"
+                )
+                if (extracted != null && extracted.first.exists() && extracted.first.length() > 0L) {
+                    try { rawTs.delete() } catch (_: Exception) {}
+                    return Pair(extracted.first, extracted.second)
+                }
+            }
 
             reportMonotonicProgress(
                 downloadId = download.id,
@@ -1201,6 +1354,44 @@ class DownloadService : Service() {
                 Pair(rawTs, "ts")
             }
         }
+    }
+
+    private fun detectRawAudioSegmentExtension(segmentPath: String, firstSegment: File): String? {
+        when {
+            segmentPath.endsWith(".mp3") -> return "mp3"
+            segmentPath.endsWith(".ogg") || segmentPath.endsWith(".opus") -> return "ogg"
+            segmentPath.endsWith(".aac") -> return "aac"
+            segmentPath.endsWith(".m4a") -> return "m4a"
+        }
+        if (!firstSegment.exists() || firstSegment.length() < 4L) return null
+        val head = ByteArray(4)
+        val read = try {
+            FileInputStream(firstSegment).use { it.read(head) }
+        } catch (_: Exception) {
+            return null
+        }
+        if (read < 4) return null
+        val b0 = head[0].toInt() and 0xFF
+        val b1 = head[1].toInt() and 0xFF
+        val b2 = head[2].toInt() and 0xFF
+        val b3 = head[3].toInt() and 0xFF
+        // MPEG-TS sync byte 0x47 -> definitely TS container, not raw audio
+        if (b0 == 0x47) return null
+        // ID3 tag or MP3 frame sync (0xFF 0xFB / 0xF3 / 0xF2 / 0xFA)
+        if ((b0 == 'I'.code && b1 == 'D'.code && b2 == '3'.code) ||
+            (b0 == 0xFF && (b1 == 0xFB || b1 == 0xFA || b1 == 0xF3 || b1 == 0xF2))
+        ) {
+            return "mp3"
+        }
+        // Ogg / Opus container ("OggS")
+        if (b0 == 'O'.code && b1 == 'g'.code && b2 == 'g'.code && b3 == 'S'.code) {
+            return "ogg"
+        }
+        // ADTS AAC frame sync (0xFF 0xF1 / 0xF9)
+        if (b0 == 0xFF && (b1 == 0xF1 || b1 == 0xF9)) {
+            return "aac"
+        }
+        return null
     }
 
     private fun decryptAes128(data: ByteArray, keyBytes: ByteArray, ivHex: String?, sequenceNumber: Long): ByteArray {

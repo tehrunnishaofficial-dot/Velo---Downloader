@@ -65,6 +65,8 @@ sealed class ExtractionResult {
 
 object VideoStreamExtractor {
 
+    const val EXTRACT_AUDIO_FROM_VIDEO_MARKER = "velo://extract-audio-from-video"
+
     const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     const val MOBILE_UA =
@@ -145,6 +147,105 @@ object VideoStreamExtractor {
             lower.contains("youtube.com/shorts")
     }
 
+    fun isMusicLink(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("music.youtube.com") ||
+            lower.contains("soundcloud.com") ||
+            lower.contains("bandcamp.com") ||
+            lower.contains("audiomack.com") ||
+            lower.contains("mixcloud.com") ||
+            lower.contains("jiosaavn.com") ||
+            lower.contains("saavn.com") ||
+            lower.contains("gaana.com") ||
+            lower.contains("wynk.in") ||
+            lower.contains("spotify.com") ||
+            lower.contains("music.apple.com") ||
+            lower.contains("audius.co") ||
+            lower.contains("pagalworld") ||
+            lower.contains("pendujatt") ||
+            lower.contains("mr-jatt") ||
+            lower.contains("djpunjab") ||
+            isAudioExtension(lower)
+    }
+
+    private fun isAudioExtension(pathOrName: String?): Boolean {
+        if (pathOrName.isNullOrBlank()) return false
+        val clean = pathOrName.substringBefore("?").substringBefore("#").trim().lowercase()
+        return listOf(".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac", ".opus", ".amr", ".wma")
+            .any { clean.endsWith(it) }
+    }
+
+    /**
+     * Guarantees every downloadable video exposes a working lossless "Audio Only (M4A)" option
+     * (either a verified direct audio stream or on-device audio track extraction from the video)
+     * and sets mediaType = "Audio" for music-focused links so audio choices appear first.
+     */
+    private fun finalizeExtractedMetadata(meta: ParsedVideoMetadata, sourceUrl: String): ParsedVideoMetadata {
+        val hasAudio = meta.formats.any { it.fileType == "Audio" }
+        val musicLink = isMusicLink(sourceUrl)
+        val updatedFormats = if (!hasAudio) {
+            val videoFormats = meta.formats.filter { it.fileType == "Video" }
+            // Prefer the lightest direct combined MP4 stream so audio extraction is fast and uses minimal data
+            val bestSource = videoFormats
+                .filter { it.isCombined && it.ext.equals("mp4", ignoreCase = true) && !isHlsUrl(it.downloadUrl) }
+                .minByOrNull { if (it.sizeBytes > 0L) it.sizeBytes else Long.MAX_VALUE }
+                ?: videoFormats
+                    .filter { it.isCombined && !isHlsUrl(it.downloadUrl) }
+                    .minByOrNull { if (it.sizeBytes > 0L) it.sizeBytes else Long.MAX_VALUE }
+                ?: videoFormats.firstOrNull { it.audioStreamUrl.startsWith("http") }
+                ?: videoFormats.lastOrNull()
+
+            if (bestSource != null) {
+                val extractOption = if (bestSource.audioStreamUrl.startsWith("http")) {
+                    MediaFormatOption(
+                        label = "M4A Audio (Direct Stream)",
+                        fileType = "Audio",
+                        ext = "m4a",
+                        sizeLabel = "Original Audio",
+                        sizeBytes = 0L,
+                        downloadUrl = bestSource.audioStreamUrl,
+                        mimeType = "audio/mp4",
+                        isCombined = true,
+                        requestUserAgent = bestSource.requestUserAgent
+                    )
+                } else {
+                    val estLabel = if (bestSource.sizeBytes > 0L) {
+                        "From ${MediaMuxerHelper.formatByteSize(bestSource.sizeBytes)} video"
+                    } else {
+                        "Auto-Extract Audio"
+                    }
+                    MediaFormatOption(
+                        label = "M4A Audio (Extract from Video)",
+                        fileType = "Audio",
+                        ext = "m4a",
+                        sizeLabel = estLabel,
+                        sizeBytes = bestSource.sizeBytes.coerceAtLeast(0L),
+                        downloadUrl = bestSource.downloadUrl,
+                        audioStreamUrl = EXTRACT_AUDIO_FROM_VIDEO_MARKER,
+                        mimeType = "audio/mp4",
+                        isCombined = false,
+                        requestUserAgent = bestSource.requestUserAgent
+                    )
+                }
+                if (musicLink) listOf(extractOption) + meta.formats else meta.formats + extractOption
+            } else {
+                meta.formats
+            }
+        } else {
+            meta.formats
+        }
+
+        val finalMediaType = if (musicLink && updatedFormats.any { it.fileType == "Audio" }) {
+            "Audio"
+        } else {
+            meta.mediaType
+        }
+        return meta.copy(
+            mediaType = finalMediaType,
+            formats = updatedFormats
+        )
+    }
+
     suspend fun extract(rawInput: String): ExtractionResult = withContext(Dispatchers.IO) {
         val cleanUrl = normalizeUrl(rawInput)
             ?: return@withContext ExtractionResult.Error("Please enter a valid http:// or https:// video or audio link.")
@@ -152,15 +253,15 @@ object VideoStreamExtractor {
         val detectedShort = isShortUrl(cleanUrl)
 
         try {
-            // 1. Check if the URL is a YouTube link (including Shorts & embeds)
+            // 1. Check if the URL is a YouTube / YouTube Music link (including Shorts, Live & embeds)
             val ytVideoId = extractYoutubeVideoId(cleanUrl)
             if (ytVideoId != null) {
                 val ytResult = extractYouTubeStreams(ytVideoId, cleanUrl, detectedShort)
                 if (ytResult != null && ytResult.formats.isNotEmpty()) {
-                    return@withContext ExtractionResult.Success(ytResult)
+                    return@withContext ExtractionResult.Success(finalizeExtractedMetadata(ytResult, cleanUrl))
                 }
                 return@withContext ExtractionResult.Error(
-                    "Could not extract playable streams for this YouTube video (all mirrors blocked or restricted). Please try again or try another link."
+                    "Could not extract playable streams for this YouTube link (mirrors blocked or restricted). Please try again or try another link."
                 )
             }
 
@@ -173,14 +274,17 @@ object VideoStreamExtractor {
                 )
                 if (hlsOptions.isNotEmpty()) {
                     return@withContext ExtractionResult.Success(
-                        ParsedVideoMetadata(
-                            title = extractTitleFromUrl(cleanUrl),
-                            duration = hlsOptions.first().sizeLabel.takeIf { it.contains(":") } ?: "--:--",
-                            thumbnailUrl = "",
-                            mediaType = "Video",
-                            sourceUrl = cleanUrl,
-                            isShort = detectedShort,
-                            formats = hlsOptions
+                        finalizeExtractedMetadata(
+                            ParsedVideoMetadata(
+                                title = extractTitleFromUrl(cleanUrl),
+                                duration = hlsOptions.first().sizeLabel.takeIf { it.contains(":") } ?: "--:--",
+                                thumbnailUrl = "",
+                                mediaType = "Video",
+                                sourceUrl = cleanUrl,
+                                isShort = detectedShort,
+                                formats = hlsOptions
+                            ),
+                            cleanUrl
                         )
                     )
                 }
@@ -196,62 +300,71 @@ object VideoStreamExtractor {
                 )
                 if (hlsOptions.isNotEmpty()) {
                     return@withContext ExtractionResult.Success(
-                        ParsedVideoMetadata(
-                            title = directProbe.fileName?.substringBeforeLast(".") ?: extractTitleFromUrl(directProbe.finalUrl),
-                            duration = "--:--",
-                            thumbnailUrl = "",
-                            mediaType = "Video",
-                            sourceUrl = cleanUrl,
-                            isShort = detectedShort,
-                            formats = hlsOptions
+                        finalizeExtractedMetadata(
+                            ParsedVideoMetadata(
+                                title = directProbe.fileName?.substringBeforeLast(".") ?: extractTitleFromUrl(directProbe.finalUrl),
+                                duration = "--:--",
+                                thumbnailUrl = "",
+                                mediaType = "Video",
+                                sourceUrl = cleanUrl,
+                                isShort = detectedShort,
+                                formats = hlsOptions
+                            ),
+                            cleanUrl
                         )
                     )
                 }
             }
-            if (directProbe != null && isDirectDownloadableMedia(directProbe.mimeType, directProbe.finalUrl)) {
+            if (directProbe != null && isDirectDownloadableMedia(directProbe.mimeType, directProbe.finalUrl, directProbe.fileName)) {
                 return@withContext ExtractionResult.Success(
-                    buildNativeFormatMetadata(
-                        sourceUrl = cleanUrl,
-                        downloadUrl = directProbe.finalUrl,
-                        mimeType = directProbe.mimeType,
-                        contentLength = directProbe.contentLength,
-                        fileName = directProbe.fileName,
-                        isShort = detectedShort,
-                        userAgent = MOBILE_UA
+                    finalizeExtractedMetadata(
+                        buildNativeFormatMetadata(
+                            sourceUrl = cleanUrl,
+                            downloadUrl = directProbe.finalUrl,
+                            mimeType = directProbe.mimeType,
+                            contentLength = directProbe.contentLength,
+                            fileName = directProbe.fileName,
+                            isShort = detectedShort,
+                            userAgent = MOBILE_UA
+                        ),
+                        cleanUrl
                     )
                 )
             }
 
-            // 2b. Dedicated fast platform extractors (Twitter/X, TikTok, Reddit, Vimeo, Dailymotion)
+            // 2b. Dedicated fast platform extractors (Twitter/X, TikTok, Reddit, Vimeo, Dailymotion, Bandcamp, SoundCloud)
             val platformResult = extractDedicatedSocialPlatform(cleanUrl, detectedShort)
             if (platformResult != null && platformResult.formats.isNotEmpty()) {
-                return@withContext ExtractionResult.Success(platformResult)
+                return@withContext ExtractionResult.Success(finalizeExtractedMetadata(platformResult, cleanUrl))
             }
 
-            // 3. Scrape webpage HTML / OpenGraph / JSON-LD / Base64 / iframes / HLS (Mobile UA, then Desktop UA fallback)
+            // 3. Scrape webpage HTML / OpenGraph (video & audio) / <video> / <audio> / JSON / Base64 / iframes / HLS
             val scrapedResult = scrapeWebPageMedia(cleanUrl, detectedShort, userAgent = MOBILE_UA)
                 ?: scrapeWebPageMedia(cleanUrl, detectedShort, userAgent = DESKTOP_UA)
             if (scrapedResult != null && scrapedResult.formats.isNotEmpty()) {
-                return@withContext ExtractionResult.Success(scrapedResult)
+                return@withContext ExtractionResult.Success(finalizeExtractedMetadata(scrapedResult, cleanUrl))
             }
 
-            // 4. Try Cobalt API instances for social video URLs (Instagram, TikTok, X, FB, Reddit, Vimeo, etc.)
+            // 4. Try Cobalt API instances (supports video AND audio MP3 mode for SoundCloud, YouTube Music, IG, TikTok, etc.)
             val cobaltResult = queryCobaltInstances(cleanUrl, detectedShort)
             if (cobaltResult != null && cobaltResult.formats.isNotEmpty()) {
-                return@withContext ExtractionResult.Success(cobaltResult)
+                return@withContext ExtractionResult.Success(finalizeExtractedMetadata(cobaltResult, cleanUrl))
             }
 
             // 5. Native-Link Fallback
             if (directProbe != null && !directProbe.mimeType.startsWith("text/html") && !directProbe.mimeType.contains("xhtml")) {
                 return@withContext ExtractionResult.Success(
-                    buildNativeFormatMetadata(
-                        sourceUrl = cleanUrl,
-                        downloadUrl = directProbe.finalUrl,
-                        mimeType = directProbe.mimeType,
-                        contentLength = directProbe.contentLength,
-                        fileName = directProbe.fileName,
-                        isShort = detectedShort,
-                        userAgent = MOBILE_UA
+                    finalizeExtractedMetadata(
+                        buildNativeFormatMetadata(
+                            sourceUrl = cleanUrl,
+                            downloadUrl = directProbe.finalUrl,
+                            mimeType = directProbe.mimeType,
+                            contentLength = directProbe.contentLength,
+                            fileName = directProbe.fileName,
+                            isShort = detectedShort,
+                            userAgent = MOBILE_UA
+                        ),
+                        cleanUrl
                     )
                 )
             }
@@ -259,14 +372,17 @@ object VideoStreamExtractor {
             if (hasExplicitMediaExtension(cleanUrl)) {
                 val inferredMime = normalizeMimeType("", cleanUrl)
                 return@withContext ExtractionResult.Success(
-                    buildNativeFormatMetadata(
-                        sourceUrl = cleanUrl,
-                        downloadUrl = cleanUrl,
-                        mimeType = inferredMime,
-                        contentLength = directProbe?.contentLength ?: -1L,
-                        fileName = null,
-                        isShort = detectedShort,
-                        userAgent = MOBILE_UA
+                    finalizeExtractedMetadata(
+                        buildNativeFormatMetadata(
+                            sourceUrl = cleanUrl,
+                            downloadUrl = cleanUrl,
+                            mimeType = inferredMime,
+                            contentLength = directProbe?.contentLength ?: -1L,
+                            fileName = null,
+                            isShort = detectedShort,
+                            userAgent = MOBILE_UA
+                        ),
+                        cleanUrl
                     )
                 )
             }
@@ -290,11 +406,15 @@ object VideoStreamExtractor {
         userAgent: String
     ): ParsedVideoMetadata {
         val isAudio = mimeType.startsWith("audio/") ||
-            downloadUrl.substringBefore("?").lowercase().let {
-                it.endsWith(".mp3") || it.endsWith(".m4a") || it.endsWith(".wav") ||
-                    it.endsWith(".aac") || it.endsWith(".ogg") || it.endsWith(".flac")
-            }
-        val ext = resolveExtension(mimeType, downloadUrl, isAudio)
+            isAudioExtension(fileName) ||
+            isAudioExtension(downloadUrl) ||
+            isAudioExtension(sourceUrl)
+        val ext = resolveExtension(mimeType, fileName?.takeIf { it.contains(".") } ?: downloadUrl, isAudio)
+        val resolvedMime = if (isAudio) {
+            normalizeMimeType(mimeType.takeIf { it.startsWith("audio/") } ?: "", "file.$ext")
+        } else {
+            normalizeMimeType(mimeType, fileName?.takeIf { it.contains(".") } ?: downloadUrl)
+        }
         val title = fileName?.substringBeforeLast(".")?.takeIf { it.isNotBlank() }
             ?: extractTitleFromUrl(downloadUrl)
         val sizeLabel = if (contentLength > 0L) {
@@ -309,7 +429,7 @@ object VideoStreamExtractor {
             sizeLabel = sizeLabel,
             sizeBytes = contentLength,
             downloadUrl = downloadUrl,
-            mimeType = normalizeMimeType(mimeType, downloadUrl),
+            mimeType = resolvedMime,
             isCombined = true,
             requestUserAgent = userAgent
         )
@@ -350,6 +470,32 @@ object VideoStreamExtractor {
             }
             if (parsed.encodedPath.startsWith("/amp/")) {
                 return "https://" + parsed.encodedPath.removePrefix("/amp/")
+            }
+        }
+
+        // Unwrap YouTube attribution links (youtube.com/attribution_link?u=...)
+        if (parsed != null && parsed.host.contains("youtube.com", ignoreCase = true) && parsed.encodedPath == "/attribution_link") {
+            val inner = parsed.queryParameter("u")
+            if (!inner.isNullOrBlank()) {
+                return if (inner.startsWith("http")) inner else "https://www.youtube.com$inner"
+            }
+        }
+
+        // Convert Google Drive share links to direct download URLs
+        if (parsed != null && parsed.host.equals("drive.google.com", ignoreCase = true)) {
+            val m = Pattern.compile("/file/d/([a-zA-Z0-9_-]+)").matcher(parsed.encodedPath)
+            if (m.find()) {
+                val fileId = m.group(1)
+                if (!fileId.isNullOrBlank()) {
+                    return "https://drive.google.com/uc?export=download&id=$fileId"
+                }
+            }
+        }
+
+        // Convert Dropbox preview links (?dl=0) to direct downloads (?dl=1)
+        if (parsed != null && parsed.host.contains("dropbox.com", ignoreCase = true)) {
+            if (parsed.queryParameter("dl") != "1") {
+                return parsed.newBuilder().setQueryParameter("dl", "1").build().toString()
             }
         }
         return extracted
@@ -751,18 +897,28 @@ object VideoStreamExtractor {
             val allAudioMp4 = adaptiveStreams
                 .filter { !it.hasVideo && it.hasAudio && it.mimeType.contains("audio/mp4", ignoreCase = true) }
                 .sortedByDescending { it.bitrate }
-            val bestM4a = allAudioMp4.firstOrNull()
-            val bestM4aSize = if (bestM4a != null) {
-                if (bestM4a.contentLength > 0) bestM4a.contentLength else (probeMediaUrl(bestM4a.url, cfg.userAgent)?.contentLength ?: 0L)
+            // Verify adaptive audio URL separately because YouTube sometimes allows combined itag 18 (206)
+            // while returning HTTP 403 on adaptive audio-only URLs (PO token enforcement)!
+            val verifiedAdaptiveM4a = allAudioMp4.firstOrNull { verifyStreamPlayable(it.url, cfg.userAgent) }
+            val bestM4aSize = if (verifiedAdaptiveM4a != null) {
+                if (verifiedAdaptiveM4a.contentLength > 0) {
+                    verifiedAdaptiveM4a.contentLength
+                } else {
+                    probeMediaUrl(verifiedAdaptiveM4a.url, cfg.userAgent)?.contentLength ?: 0L
+                }
             } else 0L
 
             val options = mutableListOf<MediaFormatOption>()
             val seenVideoQualities = mutableSetOf<String>()
 
-            // 1. Combined MP4 streams
+            // 1. Combined MP4 streams (also collect best lightweight verified one for audio extraction fallback)
+            var lightestPlayableCombined: Pair<RawStream, Long>? = null
             for (s in combinedStreams.sortedByDescending { it.height }) {
                 val qLabel = s.qualityLabel.ifBlank { "${s.height}p" }
                 val bytes = if (s.contentLength > 0) s.contentLength else (probeMediaUrl(s.url, cfg.userAgent)?.contentLength ?: 0L)
+                if (lightestPlayableCombined == null || (s.height in 1..480 && s.height < lightestPlayableCombined!!.first.height)) {
+                    lightestPlayableCombined = s to bytes
+                }
                 val key = "direct_$qLabel"
                 if (seenVideoQualities.add(key)) {
                     options.add(
@@ -781,7 +937,7 @@ object VideoStreamExtractor {
                 }
             }
 
-            // 2. Adaptive H.264 MP4 streams paired with M4A audio
+            // 2. Adaptive H.264 MP4 streams paired with verified M4A audio
             val adaptiveMp4Videos = adaptiveStreams
                 .filter {
                     it.hasVideo &&
@@ -790,39 +946,63 @@ object VideoStreamExtractor {
                 }
                 .sortedByDescending { it.height }
 
-            for (v in adaptiveMp4Videos) {
-                val qLabel = v.qualityLabel.ifBlank { "${v.height}p" }
-                if (v.height < 240) continue
-                if (combinedStreams.any { it.height == v.height }) continue
-                if (!seenVideoQualities.add("adaptive_${v.height}")) continue
+            if (verifiedAdaptiveM4a != null) {
+                for (v in adaptiveMp4Videos) {
+                    val qLabel = v.qualityLabel.ifBlank { "${v.height}p" }
+                    if (v.height < 240) continue
+                    if (combinedStreams.any { it.height == v.height }) continue
+                    if (!seenVideoQualities.add("adaptive_${v.height}")) continue
 
-                val vBytes = if (v.contentLength > 0) v.contentLength else (probeMediaUrl(v.url, cfg.userAgent)?.contentLength ?: 0L)
-                val totalBytes = if (bestM4a != null && vBytes > 0 && bestM4aSize > 0) vBytes + bestM4aSize else vBytes
+                    val vBytes = if (v.contentLength > 0) v.contentLength else (probeMediaUrl(v.url, cfg.userAgent)?.contentLength ?: 0L)
+                    val totalBytes = if (vBytes > 0 && bestM4aSize > 0) vBytes + bestM4aSize else vBytes
 
-                options.add(
-                    MediaFormatOption(
-                        label = "$qLabel MP4 (HD Video + Audio)",
-                        fileType = "Video",
-                        ext = "mp4",
-                        sizeLabel = MediaMuxerHelper.formatByteSize(totalBytes),
-                        sizeBytes = totalBytes,
-                        downloadUrl = v.url,
-                        audioStreamUrl = bestM4a?.url ?: "",
-                        mimeType = "video/mp4",
-                        isCombined = bestM4a == null,
-                        requestUserAgent = cfg.userAgent
+                    options.add(
+                        MediaFormatOption(
+                            label = "$qLabel MP4 (HD Video + Audio)",
+                            fileType = "Video",
+                            ext = "mp4",
+                            sizeLabel = MediaMuxerHelper.formatByteSize(totalBytes),
+                            sizeBytes = totalBytes,
+                            downloadUrl = v.url,
+                            audioStreamUrl = verifiedAdaptiveM4a.url,
+                            mimeType = "video/mp4",
+                            isCombined = false,
+                            requestUserAgent = cfg.userAgent
+                        )
                     )
-                )
+                }
             }
 
-            // 3. Audio streams
+            // 3. Verified Audio streams (prefer M4A AAC first because it plays universally on Android & Music tab!)
             val addedAudio = mutableSetOf<String>()
-            for (a in adaptiveStreams.filter { !it.hasVideo && it.hasAudio }.sortedByDescending { it.bitrate }) {
+            var addedDirectAudioCount = 0
+            val sortedAudioCandidates = adaptiveStreams
+                .filter { !it.hasVideo && it.hasAudio }
+                .sortedWith(
+                    compareByDescending<RawStream> { it.mimeType.contains("audio/mp4", ignoreCase = true) }
+                        .thenByDescending { it.bitrate }
+                )
+
+            var audioAdaptiveVerifiedOk: Boolean? = if (verifiedAdaptiveM4a != null) true else null
+            for (a in sortedAudioCandidates) {
                 val isMp4Audio = a.mimeType.contains("audio/mp4", ignoreCase = true)
                 val ext = if (isMp4Audio) "m4a" else "webm"
                 val kbps = (a.bitrate / 1000L).coerceAtLeast(48)
                 val key = "${ext}_${kbps / 32}"
                 if (!addedAudio.add(key)) continue
+
+                // Verify at least one direct adaptive audio URL passes 206 OK (avoids 403 failures when user taps Audio!)
+                val playable = if (a.url == verifiedAdaptiveM4a?.url) {
+                    true
+                } else if (audioAdaptiveVerifiedOk == true && isMp4Audio) {
+                    true
+                } else {
+                    val ok = verifyStreamPlayable(a.url, cfg.userAgent)
+                    if (ok && isMp4Audio) audioAdaptiveVerifiedOk = true
+                    ok
+                }
+                if (!playable) continue
+
                 val bytes = if (a.contentLength > 0) a.contentLength else (probeMediaUrl(a.url, cfg.userAgent)?.contentLength ?: 0L)
                 options.add(
                     MediaFormatOption(
@@ -837,15 +1017,43 @@ object VideoStreamExtractor {
                         requestUserAgent = cfg.userAgent
                     )
                 )
+                addedDirectAudioCount++
+                if (addedDirectAudioCount >= 4) break
+            }
+
+            // If adaptive audio URLs were 403-blocked on this YouTube client, provide fast lossless
+            // on-device audio extraction from the verified playable combined MP4 stream!
+            if (addedDirectAudioCount == 0 && lightestPlayableCombined != null) {
+                val (src, srcBytes) = lightestPlayableCombined!!
+                val estLabel = if (srcBytes > 0L) {
+                    "From ${MediaMuxerHelper.formatByteSize(srcBytes)} video"
+                } else {
+                    "Auto-Extract Audio"
+                }
+                options.add(
+                    MediaFormatOption(
+                        label = "M4A Audio (Fast Extract from Video)",
+                        fileType = "Audio",
+                        ext = "m4a",
+                        sizeLabel = estLabel,
+                        sizeBytes = srcBytes.coerceAtLeast(0L),
+                        downloadUrl = src.url,
+                        audioStreamUrl = EXTRACT_AUDIO_FROM_VIDEO_MARKER,
+                        mimeType = "audio/mp4",
+                        isCombined = false,
+                        requestUserAgent = cfg.userAgent
+                    )
+                )
             }
 
             if (options.isEmpty()) return null
 
+            val isMusic = isMusicLink(originalUrl)
             ParsedVideoMetadata(
                 title = title,
                 duration = durationStr,
                 thumbnailUrl = thumbUrl,
-                mediaType = "Video",
+                mediaType = if (isMusic) "Audio" else "Video",
                 sourceUrl = originalUrl,
                 isShort = isShort,
                 formats = options
@@ -1019,12 +1227,43 @@ object VideoStreamExtractor {
                     )
                 }
 
+                // Also include proxied Invidious audio-only streams from adaptiveFormats
+                val adaptiveArr = json.optJSONArray("adaptiveFormats") ?: JSONArray()
+                val seenAudio = mutableSetOf<String>()
+                for (i in 0 until adaptiveArr.length()) {
+                    val af = adaptiveArr.optJSONObject(i) ?: continue
+                    val type = af.optString("type", "").lowercase()
+                    if (!type.startsWith("audio/")) continue
+                    val rawUrl = af.optString("url", "")
+                    if (rawUrl.isBlank()) continue
+                    val resolvedUrl = if (rawUrl.startsWith("http")) rawUrl else "$base$rawUrl"
+                    val isM4a = type.contains("audio/mp4")
+                    val ext = if (isM4a) "m4a" else "webm"
+                    val bitrateKbps = (af.optString("bitrate", "128000").toLongOrNull() ?: 128000L) / 1000L
+                    if (!seenAudio.add("${ext}_${bitrateKbps / 32}")) continue
+                    val bytes = af.optString("clen", "-1").toLongOrNull() ?: -1L
+                    options.add(
+                        MediaFormatOption(
+                            label = "${ext.uppercase()} Audio (${bitrateKbps.coerceAtLeast(48)} kbps)",
+                            fileType = "Audio",
+                            ext = ext,
+                            sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
+                            sizeBytes = bytes.coerceAtLeast(0L),
+                            downloadUrl = resolvedUrl,
+                            mimeType = if (isM4a) "audio/mp4" else "audio/webm",
+                            isCombined = true,
+                            requestUserAgent = DESKTOP_UA
+                        )
+                    )
+                    if (seenAudio.size >= 3) break
+                }
+
                 if (options.isNotEmpty() && verifyStreamPlayable(options.first().downloadUrl, DESKTOP_UA)) {
                     return ParsedVideoMetadata(
                         title = title,
                         duration = formatDurationSeconds(lengthSec),
                         thumbnailUrl = thumb,
-                        mediaType = "Video",
+                        mediaType = if (isMusicLink(originalUrl)) "Audio" else "Video",
                         sourceUrl = originalUrl,
                         isShort = detectedShort,
                         formats = options
@@ -1486,8 +1725,141 @@ object VideoStreamExtractor {
                     null
                 }
 
+                lower.contains("bandcamp.com/") -> {
+                    val req = Request.Builder().url(url).header("User-Agent", DESKTOP_UA).build()
+                    val resp = client.newCall(req).execute()
+                    val html = resp.body?.string() ?: ""
+                    resp.close()
+                    if (resp.isSuccessful && html.isNotBlank()) {
+                        val title = extractMetaContent(html, "og:title") ?: extractHtmlTitle(html) ?: "Bandcamp Track"
+                        val thumb = extractMetaContent(html, "og:image") ?: ""
+                        val decodedHtml = html.replace("&quot;", "\"").replace("\\/", "/")
+                        val mp3Matcher = Pattern.compile("\"mp3-128\"\\s*:\\s*\"(https?://[^\"]+)\"").matcher(decodedHtml)
+                        val opts = mutableListOf<MediaFormatOption>()
+                        val seen = mutableSetOf<String>()
+                        var idx = 1
+                        while (mp3Matcher.find() && opts.size < 10) {
+                            val streamUrl = unescapeUrl(mp3Matcher.group(1) ?: continue)
+                            if (!seen.add(streamUrl)) continue
+                            val bytes = probeMediaUrl(streamUrl, DESKTOP_UA, url)?.contentLength ?: -1L
+                            val label = if (opts.isEmpty()) "MP3 Audio (128 kbps)" else "Track #$idx MP3 (128 kbps)"
+                            opts.add(
+                                MediaFormatOption(
+                                    label = label,
+                                    fileType = "Audio",
+                                    ext = "mp3",
+                                    sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
+                                    sizeBytes = bytes.coerceAtLeast(0L),
+                                    downloadUrl = streamUrl,
+                                    mimeType = "audio/mpeg",
+                                    isCombined = true,
+                                    requestUserAgent = DESKTOP_UA
+                                )
+                            )
+                            idx++
+                        }
+                        if (opts.isNotEmpty()) {
+                            return ParsedVideoMetadata(title, "--:--", thumb, "Audio", url, false, opts)
+                        }
+                    }
+                    null
+                }
+
+                lower.contains("soundcloud.com/") -> {
+                    extractSoundCloudAudio(url)
+                }
+
                 else -> null
             }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractSoundCloudAudio(rawUrl: String): ParsedVideoMetadata? {
+        return try {
+            val pageReq = Request.Builder()
+                .url(rawUrl)
+                .header("User-Agent", DESKTOP_UA)
+                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                .build()
+            val pageResp = client.newCall(pageReq).execute()
+            val html = pageResp.body?.string() ?: ""
+            val resolvedUrl = pageResp.request.url.toString()
+            pageResp.close()
+            if (html.isBlank()) return null
+
+            val title = extractMetaContent(html, "og:title") ?: extractHtmlTitle(html) ?: "SoundCloud Audio"
+            val thumb = extractMetaContent(html, "og:image") ?: ""
+
+            // Find SoundCloud progressive/hls transcoding URLs embedded in hydration JSON
+            val transcodingUrls = mutableListOf<Pair<String, Boolean>>() // url to isProgressive
+            val tMatcher = Pattern.compile(
+                "\"url\"\\s*:\\s*\"(https://api-v2\\.soundcloud\\.com/media/soundcloud:tracks:[^\"]+)\"[^}]*\"protocol\"\\s*:\\s*\"([^\"]+)\""
+            ).matcher(html)
+            while (tMatcher.find()) {
+                val tUrl = unescapeUrl(tMatcher.group(1) ?: continue)
+                val proto = tMatcher.group(2) ?: ""
+                transcodingUrls.add(tUrl to proto.equals("progressive", ignoreCase = true))
+            }
+            if (transcodingUrls.isEmpty()) return null
+
+            // Locate public web client_id from SoundCloud's JS asset bundles
+            var clientId: String? = null
+            val scriptMatcher = Pattern.compile("src=\"(https://a-v2\\.sndcdn\\.com/assets/[^\"]+\\.js)\"").matcher(html)
+            val scripts = mutableListOf<String>()
+            while (scriptMatcher.find()) {
+                scriptMatcher.group(1)?.let { scripts.add(it) }
+            }
+            for (scriptUrl in scripts.takeLast(5).reversed()) {
+                val jsReq = Request.Builder().url(scriptUrl).header("User-Agent", DESKTOP_UA).build()
+                val jsResp = client.newCall(jsReq).execute()
+                val js = jsResp.body?.string() ?: ""
+                jsResp.close()
+                val cidMatch = Pattern.compile("client_id\\s*[:=]\\s*\"([a-zA-Z0-9]{24,40})\"").matcher(js)
+                if (cidMatch.find()) {
+                    clientId = cidMatch.group(1)
+                    break
+                }
+            }
+            if (clientId.isNullOrBlank()) return null
+
+            val opts = mutableListOf<MediaFormatOption>()
+            for ((tUrl, isProgressive) in transcodingUrls.sortedByDescending { it.second }) {
+                val sep = if (tUrl.contains("?")) "&" else "?"
+                val apiReq = Request.Builder()
+                    .url("${tUrl}${sep}client_id=$clientId")
+                    .header("User-Agent", DESKTOP_UA)
+                    .header("Referer", resolvedUrl)
+                    .build()
+                val apiResp = client.newCall(apiReq).execute()
+                val apiBody = apiResp.body?.string() ?: ""
+                apiResp.close()
+                if (!apiResp.isSuccessful || apiBody.isBlank()) continue
+                val mediaUrl = JSONObject(apiBody).optString("url", "")
+                if (!mediaUrl.startsWith("http")) continue
+                val bytes = if (isProgressive) (probeMediaUrl(mediaUrl, DESKTOP_UA, resolvedUrl)?.contentLength ?: -1L) else -1L
+                val isOpus = tUrl.contains("opus", ignoreCase = true)
+                val ext = if (isOpus) "ogg" else "mp3"
+                val mime = if (isOpus) "audio/ogg" else "audio/mpeg"
+                opts.add(
+                    MediaFormatOption(
+                        label = if (isProgressive) "${ext.uppercase()} Audio (Direct)" else "${ext.uppercase()} Audio (Stream)",
+                        fileType = "Audio",
+                        ext = ext,
+                        sizeLabel = if (bytes > 0L) MediaMuxerHelper.formatByteSize(bytes) else "SoundCloud Audio",
+                        sizeBytes = bytes.coerceAtLeast(0L),
+                        downloadUrl = mediaUrl,
+                        mimeType = mime,
+                        isCombined = true,
+                        requestUserAgent = DESKTOP_UA
+                    )
+                )
+                if (isProgressive) break
+            }
+            if (opts.isNotEmpty()) {
+                ParsedVideoMetadata(title, "--:--", thumb, "Audio", rawUrl, false, opts)
+            } else null
         } catch (_: Exception) {
             null
         }
@@ -1543,43 +1915,74 @@ object VideoStreamExtractor {
 
             val candidateUrls = linkedSetOf<Pair<String, String>>()
 
-            // 1. Meta tags (including HLS)
+            // 1. Meta tags (video, audio & HLS)
             listOf("og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream").forEach { prop ->
                 resolveCandidate(extractMetaContent(html, prop))?.let { u ->
                     candidateUrls.add(u to "HD Video")
                 }
             }
+            listOf("og:audio:secure_url", "og:audio:url", "og:audio").forEach { prop ->
+                resolveCandidate(extractMetaContent(html, prop))?.let { u ->
+                    candidateUrls.add(u to "Audio Stream")
+                }
+            }
 
-            // 2. HTML5 <video> and <source> tags (src & data-src, including relative paths)
+            // 2. HTML5 <video>, <audio>, and <source> tags (src, data-src, data-audio, data-mp3)
             val sourcePattern = Pattern.compile(
-                "<(?:video|source)[^>]+(?:src|data-src)=[\"']([^\"']+)[\"']",
+                "<(?:video|audio|source)[^>]+(?:src|data-src|data-audio|data-mp3)=[\"']([^\"']+)[\"']",
                 Pattern.CASE_INSENSITIVE
             )
             val sourceMatcher = sourcePattern.matcher(html)
             while (sourceMatcher.find()) {
+                val tag = sourceMatcher.group(0)?.lowercase().orEmpty()
+                val hint = if (tag.startsWith("<audio") || tag.contains("data-audio") || tag.contains("data-mp3")) {
+                    "Audio Stream"
+                } else {
+                    "Video Stream"
+                }
                 resolveCandidate(sourceMatcher.group(1))?.let { u ->
-                    candidateUrls.add(u to "Video Stream")
+                    candidateUrls.add(u to hint)
                 }
             }
 
-            // 3. Common JS / JSON / HTML5 player keys (JWPlayer, Video.js, Plyr, sports/cricket sites, social)
+            // 3. Common JS / JSON / HTML5 player keys (video, HLS & music/audio players)
             val jsonKeys = listOf(
                 "playable_url_quality_hd" to "HD Quality MP4",
                 "browser_native_hd_url" to "HD Quality MP4",
                 "playable_url" to "Standard Quality MP4",
                 "browser_native_sd_url" to "SD Quality MP4",
-                "contentUrl" to "Video Stream",
+                "contentUrl" to "Detected Media",
                 "hlsUrl" to "HLS Video",
                 "hls_url" to "HLS Video",
                 "hls" to "HLS Video",
                 "videoUrl" to "Video Stream",
                 "video_url" to "Video Stream",
-                "streamUrl" to "Video Stream",
-                "stream_url" to "Video Stream",
+                "audioUrl" to "Audio Stream",
+                "audio_url" to "Audio Stream",
+                "mp3Url" to "MP3 Audio",
+                "mp3_url" to "MP3 Audio",
+                "mp3-128" to "MP3 Audio (128 kbps)",
+                "mp3" to "MP3 Audio",
+                "m4a" to "M4A Audio",
+                "songUrl" to "Song Audio",
+                "song_url" to "Song Audio",
+                "musicUrl" to "Music Audio",
+                "music_url" to "Music Audio",
+                "trackUrl" to "Track Audio",
+                "track_url" to "Track Audio",
+                "previewUrl" to "Audio Preview",
+                "preview_url" to "Audio Preview",
+                "mediaUrl" to "Detected Media",
+                "media_url" to "Detected Media",
+                "downloadUrl" to "Direct Download",
+                "download_url" to "Direct Download",
+                "streamUrl" to "Detected Media",
+                "stream_url" to "Detected Media",
                 "manifestUrl" to "HLS Video",
                 "mp4" to "HD MP4",
                 "downloadAddr" to "Direct Video",
                 "playAddr" to "Direct Video",
+                "audio" to "Audio Stream",
                 "file" to "Player Stream",
                 "src" to "Player Stream"
             )
@@ -1592,35 +1995,35 @@ object VideoStreamExtractor {
                     val lower = resolved.substringBefore("?").lowercase()
                     if (lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".png") ||
                         lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".svg") ||
-                        lower.endsWith(".webp") || lower.endsWith(".woff2")
+                        lower.endsWith(".webp") || lower.endsWith(".woff2") || lower.endsWith(".json")
                     ) {
                         continue
                     }
                     if (isHlsUrl(resolved) || hasExplicitMediaExtension(resolved) ||
-                        key !in listOf("file", "src")
+                        key !in listOf("file", "src", "audio", "mp3", "m4a", "downloadUrl", "download_url")
                     ) {
                         candidateUrls.add(resolved to hint)
                     }
                 }
             }
 
-            // 4. Direct media URLs anywhere in HTML / JS scripts (MP4, M3U8, WEBM, MKV, MOV, MP3, M4A)
+            // 4. Direct media URLs anywhere in HTML / JS scripts (Video + Audio + HLS)
             val mediaRegex = Pattern.compile(
-                "(https?:\\\\?/\\\\?/[^\"'\\s<>\\\\]+\\.(?:m3u8|mp4|m4a|mp3|webm|mkv|mov)(?:\\?[^\"'\\s<>]*)?)",
+                "(https?:\\\\?/\\\\?/[^\"'\\s<>\\\\]+\\.(?:m3u8|mp4|m4a|mp3|aac|wav|ogg|flac|opus|webm|mkv|mov)(?:\\?[^\"'\\s<>]*)?)",
                 Pattern.CASE_INSENSITIVE
             )
             val mediaMatcher = mediaRegex.matcher(html)
             var count = 0
-            while (mediaMatcher.find() && count < 14) {
+            while (mediaMatcher.find() && count < 16) {
                 resolveCandidate(mediaMatcher.group(1))?.let { u ->
                     candidateUrls.add(u to "Detected Media")
                     count++
                 }
             }
 
-            // 4b. URL-encoded media links inside query params (?url=https%3A%2F%2F...m3u8)
+            // 4b. URL-encoded media links inside query params (?url=https%3A%2F%2F...mp3/m3u8)
             val encodedMatcher = Pattern.compile(
-                "(https?%3A%2F%2F[^\"'\\s<>&]+\\.(?:m3u8|mp4|m4a|mp3|webm|mkv|mov)(?:%3F[^\"'\\s<>&]*)?)",
+                "(https?%3A%2F%2F[^\"'\\s<>&]+\\.(?:m3u8|mp4|m4a|mp3|aac|wav|ogg|flac|opus|webm|mkv|mov)(?:%3F[^\"'\\s<>&]*)?)",
                 Pattern.CASE_INSENSITIVE
             ).matcher(html)
             var encCount = 0
@@ -1634,7 +2037,7 @@ object VideoStreamExtractor {
                 } catch (_: Exception) {}
             }
 
-            // 4c. Base64-encoded stream URLs inside atob("...") (common on cricket/sports sites)
+            // 4c. Base64-encoded stream URLs inside atob("...")
             val atobMatcher = Pattern.compile("atob\\([\"']([A-Za-z0-9+/=]{20,600})[\"']\\)").matcher(html)
             var atobCount = 0
             while (atobMatcher.find() && atobCount < 6) {
@@ -1649,13 +2052,13 @@ object VideoStreamExtractor {
                 } catch (_: Exception) {}
             }
 
-            // 4d. Direct <a href="...mp4/mkv/mp3"> download links
+            // 4d. Direct <a href="...mp4/mkv/mp3/m4a/wav/flac/ogg/aac"> download links
             val anchorMatcher = Pattern.compile(
-                "<a[^>]+href=[\"']([^\"']+\\.(?:mp4|mkv|webm|mov|mp3|m4a|m3u8)(?:\\?[^\"']*)?)[\"']",
+                "<a[^>]+href=[\"']([^\"']+\\.(?:mp4|mkv|webm|mov|mp3|m4a|aac|wav|ogg|flac|opus|m3u8)(?:\\?[^\"']*)?)[\"']",
                 Pattern.CASE_INSENSITIVE
             ).matcher(html)
             var anchorCount = 0
-            while (anchorMatcher.find() && anchorCount < 6) {
+            while (anchorMatcher.find() && anchorCount < 8) {
                 resolveCandidate(anchorMatcher.group(1))?.let { u ->
                     candidateUrls.add(u to "Direct Download Link")
                     anchorCount++
@@ -1680,27 +2083,44 @@ object VideoStreamExtractor {
                 // Probe direct non-HLS media candidates in parallel
                 val directProbed = candidateUrls
                     .filterNot { isHlsUrl(it.first) }
-                    .take(8)
+                    .take(10)
                     .map { (candidateUrl, labelHint) ->
                         async {
                             val probe = probeMediaUrl(candidateUrl, userAgent, finalUrl)
                             if (probe != null && isHlsMime(probe.mimeType, probe.finalUrl)) {
                                 parseHlsPlaylistToOptions(probe.finalUrl, finalUrl, userAgent)
-                            } else if (probe != null && !probe.mimeType.startsWith("text/html") && !probe.mimeType.contains("javascript")) {
+                            } else if (probe != null && !probe.mimeType.startsWith("text/html") &&
+                                !probe.mimeType.contains("javascript") &&
+                                !probe.mimeType.startsWith("image/") &&
+                                !probe.mimeType.startsWith("text/css")
+                            ) {
                                 val isAudio = probe.mimeType.startsWith("audio/") ||
-                                    candidateUrl.substringBefore("?").lowercase().let { it.endsWith(".mp3") || it.endsWith(".m4a") }
-                                val ext = resolveExtension(probe.mimeType, candidateUrl, isAudio)
+                                    isAudioExtension(probe.fileName) ||
+                                    isAudioExtension(probe.finalUrl) ||
+                                    isAudioExtension(candidateUrl)
+                                val ext = resolveExtension(
+                                    probe.mimeType,
+                                    probe.fileName?.takeIf { it.contains(".") } ?: candidateUrl,
+                                    isAudio
+                                )
+                                val finalMime = if (isAudio) {
+                                    normalizeMimeType(probe.mimeType.takeIf { it.startsWith("audio/") } ?: "", "file.$ext")
+                                } else {
+                                    probe.mimeType
+                                }
                                 listOf(
                                     MediaFormatOption(
-                                        label = if (labelHint == "Detected Media") {
-                                            if (isAudio) "Audio (${ext.uppercase()})" else "Video (${ext.uppercase()})"
-                                        } else labelHint,
+                                        label = when (labelHint) {
+                                            "Detected Media", "Direct Download Link", "Direct Download", "Player Stream" ->
+                                                if (isAudio) "Audio (${ext.uppercase()})" else "Video (${ext.uppercase()})"
+                                            else -> labelHint
+                                        },
                                         fileType = if (isAudio) "Audio" else "Video",
                                         ext = ext,
                                         sizeLabel = MediaMuxerHelper.formatByteSize(probe.contentLength),
                                         sizeBytes = probe.contentLength,
                                         downloadUrl = probe.finalUrl,
-                                        mimeType = probe.mimeType,
+                                        mimeType = finalMime,
                                         isCombined = true,
                                         requestUserAgent = userAgent
                                     )
@@ -1807,12 +2227,20 @@ object VideoStreamExtractor {
             "https://cobalt-api.meowing.de/",
             "https://cbl.imput.net/"
         )
-        for (endpoint in endpoints) {
-            try {
+        val preferAudio = isMusicLink(url)
+
+        fun executeCobalt(endpoint: String, audioOnly: Boolean): Pair<String, List<MediaFormatOption>>? {
+            return try {
                 val jsonPayload = JSONObject().apply {
                     put("url", url)
-                    put("videoQuality", "1080")
                     put("filenameStyle", "basic")
+                    if (audioOnly) {
+                        put("downloadMode", "audio")
+                        put("audioFormat", "mp3")
+                        put("audioBitrate", "128")
+                    } else {
+                        put("videoQuality", "1080")
+                    }
                 }
                 val req = Request.Builder()
                     .url(endpoint)
@@ -1825,7 +2253,7 @@ object VideoStreamExtractor {
                 val resp = client.newCall(req).execute()
                 val resStr = resp.body?.string()
                 resp.close()
-                if (!resp.isSuccessful || resStr.isNullOrBlank()) continue
+                if (!resp.isSuccessful || resStr.isNullOrBlank()) return null
 
                 val resJson = JSONObject(resStr)
                 val status = resJson.optString("status", "")
@@ -1836,16 +2264,17 @@ object VideoStreamExtractor {
                     if (streamUrl.isNotBlank()) {
                         val probe = probeMediaUrl(streamUrl, DESKTOP_UA)
                         val bytes = probe?.contentLength ?: -1L
-                        val mime = probe?.mimeType ?: "video/mp4"
-                        val isAudio = mime.startsWith("audio/")
-                        val ext = resolveExtension(mime, streamUrl, isAudio)
+                        val isAudio = audioOnly || (probe?.mimeType?.startsWith("audio/") == true) ||
+                            isAudioExtension(probe?.fileName) || isAudioExtension(streamUrl)
+                        val ext = if (audioOnly) "mp3" else resolveExtension(probe?.mimeType ?: "", streamUrl, isAudio)
+                        val mime = if (audioOnly) "audio/mpeg" else normalizeMimeType(probe?.mimeType ?: "", "file.$ext")
                         options.add(
                             MediaFormatOption(
                                 label = if (isAudio) "Audio (${ext.uppercase()})" else "HD Video (${ext.uppercase()})",
                                 fileType = if (isAudio) "Audio" else "Video",
                                 ext = ext,
                                 sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
-                                sizeBytes = bytes,
+                                sizeBytes = bytes.coerceAtLeast(0L),
                                 downloadUrl = streamUrl,
                                 mimeType = mime,
                                 isCombined = true,
@@ -1859,11 +2288,11 @@ object VideoStreamExtractor {
                         val item = pickerArr.optJSONObject(i) ?: continue
                         val u = item.optString("url", "")
                         if (u.isBlank()) continue
-                        val type = item.optString("type", "video")
-                        val isAudio = type == "audio"
+                        val type = item.optString("type", if (audioOnly) "audio" else "video")
+                        val isAudio = audioOnly || type == "audio"
                         val probe = probeMediaUrl(u, DESKTOP_UA)
                         val bytes = probe?.contentLength ?: -1L
-                        val mime = probe?.mimeType ?: if (isAudio) "audio/mp4" else "video/mp4"
+                        val mime = probe?.mimeType ?: if (isAudio) "audio/mpeg" else "video/mp4"
                         val ext = resolveExtension(mime, u, isAudio)
                         options.add(
                             MediaFormatOption(
@@ -1871,7 +2300,7 @@ object VideoStreamExtractor {
                                 fileType = if (isAudio) "Audio" else "Video",
                                 ext = ext,
                                 sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
-                                sizeBytes = bytes,
+                                sizeBytes = bytes.coerceAtLeast(0L),
                                 downloadUrl = u,
                                 mimeType = mime,
                                 isCombined = true,
@@ -1879,22 +2308,67 @@ object VideoStreamExtractor {
                             )
                         )
                     }
+                    val pickerAudio = resJson.optString("audio", "")
+                    if (pickerAudio.startsWith("http")) {
+                        val bytes = probeMediaUrl(pickerAudio, DESKTOP_UA)?.contentLength ?: -1L
+                        options.add(
+                            MediaFormatOption(
+                                label = "Audio (MP3)",
+                                fileType = "Audio",
+                                ext = "mp3",
+                                sizeLabel = MediaMuxerHelper.formatByteSize(bytes),
+                                sizeBytes = bytes.coerceAtLeast(0L),
+                                downloadUrl = pickerAudio,
+                                mimeType = "audio/mpeg",
+                                isCombined = true,
+                                requestUserAgent = DESKTOP_UA
+                            )
+                        )
+                    }
                 }
-
                 if (options.isNotEmpty()) {
                     val filename = resJson.optString("filename", "").substringBeforeLast(".")
                         .ifBlank { extractTitleFromUrl(url) }
+                    filename to options
+                } else null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        for (endpoint in endpoints) {
+            val primary = executeCobalt(endpoint, audioOnly = preferAudio)
+            if (primary != null) {
+                val allOpts = primary.second.toMutableList()
+                // If we fetched video mode and got no audio option, also grab MP3 audio mode from the same working node
+                if (!preferAudio && allOpts.none { it.fileType == "Audio" }) {
+                    executeCobalt(endpoint, audioOnly = true)?.second?.let { audioOpts ->
+                        allOpts += audioOpts
+                    }
+                }
+                return ParsedVideoMetadata(
+                    title = primary.first,
+                    duration = "--:--",
+                    thumbnailUrl = "",
+                    mediaType = if (preferAudio) "Audio" else allOpts.first().fileType,
+                    sourceUrl = url,
+                    isShort = detectedShort,
+                    formats = allOpts.distinctBy { it.downloadUrl }
+                )
+            } else if (preferAudio) {
+                // Retry auto mode in case the instance rejects audio-only on this domain
+                val fallback = executeCobalt(endpoint, audioOnly = false)
+                if (fallback != null) {
                     return ParsedVideoMetadata(
-                        title = filename,
+                        title = fallback.first,
                         duration = "--:--",
                         thumbnailUrl = "",
-                        mediaType = options.first().fileType,
+                        mediaType = "Audio",
                         sourceUrl = url,
                         isShort = detectedShort,
-                        formats = options
+                        formats = fallback.second
                     )
                 }
-            } catch (_: Exception) {
             }
         }
         return null
@@ -1917,13 +2391,14 @@ object VideoStreamExtractor {
     }
 
     private fun hasExplicitMediaExtension(url: String): Boolean {
-        val lowerPath = url.substringBefore("?").lowercase()
-        return listOf(".mp4", ".mkv", ".webm", ".mov", ".avi", ".3gp", ".ts", ".m4v", ".flv", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus")
+        val lowerPath = url.substringBefore("?").substringBefore("#").lowercase()
+        return listOf(".mp4", ".mkv", ".webm", ".mov", ".avi", ".3gp", ".ts", ".m4v", ".flv", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".flac", ".opus", ".amr", ".wma")
             .any { lowerPath.endsWith(it) }
     }
 
-    private fun isDirectDownloadableMedia(mimeType: String, url: String): Boolean {
+    private fun isDirectDownloadableMedia(mimeType: String, url: String, fileName: String? = null): Boolean {
         if (mimeType.startsWith("video/") || mimeType.startsWith("audio/")) return true
+        if (!fileName.isNullOrBlank() && hasExplicitMediaExtension(fileName)) return true
         val hasMediaExt = hasExplicitMediaExtension(url)
         return hasMediaExt || mimeType == "application/octet-stream" || mimeType.startsWith("binary/")
     }

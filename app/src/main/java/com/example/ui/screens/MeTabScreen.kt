@@ -89,6 +89,7 @@ import com.example.ui.components.ObsidianNeonWavesBackground
 import com.example.ui.components.VaultPasswordSetupDialog
 import com.example.ui.components.VaultUnlockDialog
 import com.example.ui.components.formatCompactBytes
+import com.example.ui.theme.LocalBottomNavClearance
 import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonVioletBright
@@ -239,19 +240,20 @@ fun MeTabScreen(
                 }
             )
 
-            // 2. Scrollable Profile Card & Separate Settings Rows
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("me_tab_scroll_list"),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 6.dp,
-                    bottom = 22.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+                val bottomNavClearance = LocalBottomNavClearance.current
+                // 2. Scrollable Profile Card & Separate Settings Rows
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("me_tab_scroll_list"),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 6.dp,
+                        bottom = 22.dp + bottomNavClearance
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 // Hero Profile + Real Download Statistics Card
                 item(key = "profile_stats") {
                     MeProfileStatsCard(stats = stats)

@@ -26,6 +26,7 @@ import com.example.ui.components.GlassNavItem
 import com.example.ui.components.NeonGlassBottomBar
 import com.example.ui.components.ObsidianNeonWavesBackground
 import com.example.ui.components.VeloPrimaryGradientBrush
+import com.example.ui.theme.LocalBottomNavClearance
 import com.example.ui.theme.LocalVeloColors
 import com.example.util.PermissionHelper
 import com.example.viewmodel.DownloadViewModel
@@ -95,36 +96,34 @@ fun MainScreen(
         ) {
             val bottomContentPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 86.dp
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = bottomContentPadding)
-            ) {
-                when (selectedTab) {
-                    AppTab.Home -> {
-                        HomeTabScreen(
-                            viewModel = viewModel,
-                            onNavigateToMyFiles = { selectedTab = AppTab.MyFiles },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    AppTab.Music -> {
-                        MusicTabScreen(
-                            viewModel = viewModel,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    AppTab.MyFiles -> {
-                        DownloadManagerScreen(
-                            viewModel = viewModel,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    AppTab.Me -> {
-                        MeTabScreen(
-                            viewModel = viewModel,
-                            modifier = Modifier.fillMaxSize()
-                        )
+            CompositionLocalProvider(LocalBottomNavClearance provides bottomContentPadding) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when (selectedTab) {
+                        AppTab.Home -> {
+                            HomeTabScreen(
+                                viewModel = viewModel,
+                                onNavigateToMyFiles = { selectedTab = AppTab.MyFiles },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        AppTab.Music -> {
+                            MusicTabScreen(
+                                viewModel = viewModel,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        AppTab.MyFiles -> {
+                            DownloadManagerScreen(
+                                viewModel = viewModel,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        AppTab.Me -> {
+                            MeTabScreen(
+                                viewModel = viewModel,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }

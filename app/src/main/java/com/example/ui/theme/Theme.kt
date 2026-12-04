@@ -6,8 +6,10 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 
 @Immutable
 data class VeloThemeColors(
@@ -56,6 +58,7 @@ private val LightVeloColors = VeloThemeColors(
 )
 
 val LocalVeloColors = staticCompositionLocalOf { DarkVeloColors }
+val LocalBottomNavClearance = compositionLocalOf { 0.dp }
 
 private val NeonObsidianColorScheme = darkColorScheme(
     primary = NeonMagentaBright,
