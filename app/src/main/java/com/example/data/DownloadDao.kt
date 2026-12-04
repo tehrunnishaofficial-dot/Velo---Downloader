@@ -68,6 +68,29 @@ interface DownloadDao {
     @Query("UPDATE downloads SET downloadUrl = :downloadUrl, audioStreamUrl = :audioStreamUrl, requestUserAgent = :requestUserAgent, errorMessage = '' WHERE id = :id")
     suspend fun updateStreamUrls(id: Int, downloadUrl: String, audioStreamUrl: String, requestUserAgent: String)
 
+    @Query(
+        "UPDATE downloads SET " +
+            "downloadUrl = :downloadUrl, " +
+            "audioStreamUrl = :audioStreamUrl, " +
+            "requestUserAgent = :requestUserAgent, " +
+            "mimeType = :mimeType, " +
+            "formatLabel = :formatLabel, " +
+            "totalSize = CASE WHEN :totalSize > 0 THEN :totalSize ELSE totalSize END, " +
+            "downloadedSize = CASE WHEN :resetProgress = 1 THEN 0 ELSE downloadedSize END, " +
+            "errorMessage = '' " +
+            "WHERE id = :id AND status != 'COMPLETED'"
+    )
+    suspend fun updateStreamFallback(
+        id: Int,
+        downloadUrl: String,
+        audioStreamUrl: String,
+        requestUserAgent: String,
+        mimeType: String,
+        formatLabel: String,
+        totalSize: Long,
+        resetProgress: Int
+    )
+
     @Query("UPDATE downloads SET isPrivate = :isPrivate, galleryUri = :galleryUri, filePath = :filePath WHERE id = :id")
     suspend fun updatePrivacy(id: Int, isPrivate: Boolean, galleryUri: String, filePath: String)
 

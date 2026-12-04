@@ -241,6 +241,28 @@ class DownloadRepository(private val context: Context) {
         downloadDao.updateStreamUrls(id, downloadUrl, audioStreamUrl, requestUserAgent)
     }
 
+    suspend fun updateStreamFallback(
+        id: Int,
+        downloadUrl: String,
+        audioStreamUrl: String,
+        requestUserAgent: String,
+        mimeType: String,
+        formatLabel: String,
+        totalSize: Long,
+        resetProgress: Boolean
+    ) {
+        downloadDao.updateStreamFallback(
+            id = id,
+            downloadUrl = downloadUrl,
+            audioStreamUrl = audioStreamUrl,
+            requestUserAgent = requestUserAgent,
+            mimeType = mimeType,
+            formatLabel = formatLabel,
+            totalSize = totalSize,
+            resetProgress = if (resetProgress) 1 else 0
+        )
+    }
+
     suspend fun delete(download: DownloadEntity) {
         cleanupLocalAndMediaFiles(download)
         downloadDao.deleteDownload(download)
@@ -300,13 +322,21 @@ class DownloadRepository(private val context: Context) {
     }
 
     fun retryDownload(downloadId: Int) {
-        dispatchServiceAction(DownloadService.ACTION_START_DOWNLOAD, downloadId, foreground = true)
+        dispatchServiceAction(DownloadService.ACTION_START_DOWNLOAD, downloadId, foreground = true, forceRefresh = true)
     }
 
-    private fun dispatchServiceAction(actionName: String, downloadId: Int, foreground: Boolean) {
+    private fun dispatchServiceAction(
+        actionName: String,
+        downloadId: Int,
+        foreground: Boolean,
+        forceRefresh: Boolean = false
+    ) {
         val intent = Intent(context, DownloadService::class.java).apply {
             action = actionName
             putExtra(DownloadService.EXTRA_DOWNLOAD_ID, downloadId)
+            if (forceRefresh) {
+                putExtra(DownloadService.EXTRA_FORCE_REFRESH, true)
+            }
         }
         try {
             if (foreground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
