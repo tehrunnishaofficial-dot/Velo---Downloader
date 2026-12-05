@@ -141,6 +141,7 @@ fun loadDeduplicatedSongs(
     }
 
     for (dl in appAudioDownloads) {
+        if (dl.isPrivate || PrivateVaultStorage.isVaultPath(dl.filePath)) continue
         val uri = when {
             dl.galleryUri.startsWith("content://") -> Uri.parse(dl.galleryUri)
             dl.filePath.isNotBlank() && File(dl.filePath).exists() -> Uri.fromFile(File(dl.filePath))

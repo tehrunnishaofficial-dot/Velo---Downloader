@@ -1,10 +1,13 @@
 package com.example.ui.components
 
+import android.graphics.Bitmap
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,9 +29,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,7 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.data.DownloadEntity
 import com.example.network.VideoStreamExtractor
 import com.example.ui.theme.LocalVeloColors
@@ -47,6 +56,8 @@ import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
 import com.example.ui.theme.NeonVioletBright
 import com.example.util.MediaMuxerHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -693,7 +704,9 @@ private fun LongPressActionRow(
 @Composable
 fun PrivateVaultScreen(
     privateDownloads: List<DownloadEntity>,
-    onPlayVideo: (DownloadEntity) -> Unit,
+    leftoverGalleryCount: Int = 0,
+    onRemoveLeftoverGalleryCopies: () -> Unit = {},
+    onPlayVideo: (DownloadEntity, List<DownloadEntity>) -> Unit,
     onUnhideVideo: (DownloadEntity) -> Unit,
     onDeleteVideo: (DownloadEntity) -> Unit,
     onChangePasswords: () -> Unit,
@@ -721,6 +734,16 @@ fun PrivateVaultScreen(
             decorFitsSystemWindows = false
         )
     ) {
+        // Block screenshots & Android Recents preview while Private Vault is open
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val win = (dialogView.parent as? DialogWindowProvider)?.window
+            win?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose {
+                win?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+
         BackHandler {
             onLockAndExit()
         }
@@ -791,7 +814,7 @@ fun PrivateVaultScreen(
                                 }
                             }
                             Text(
-                                text = "Hidden from Gallery & File list",
+                                text = "Hidden everywhere • Sound OFF by default",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = velo.textSecondary
                             )
@@ -872,6 +895,56 @@ fun PrivateVaultScreen(
                     }
                 }
 
+                // Leftover Gallery copy cleanup banner (if Android requires user confirmation)
+                if (leftoverGalleryCount > 0) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("vault_leftover_gallery_banner"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xFF2B1228).copy(alpha = 0.96f),
+                        border = BorderStroke(1.2.dp, Color(0xFFFFB74D).copy(alpha = 0.85f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFFFB74D),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.vault_leftover_banner_title, leftoverGalleryCount),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = stringResource(R.string.vault_leftover_banner_desc),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFFE0B2)
+                                )
+                            }
+                            VeloNeonButton(
+                                text = stringResource(R.string.vault_leftover_remove_btn),
+                                onClick = onRemoveLeftoverGalleryCopies,
+                                minHeight = 42.dp,
+                                fontSize = 12.sp,
+                                horizontalPadding = 12.dp,
+                                glowElevation = 8.dp,
+                                modifier = Modifier.testTag("vault_remove_leftover_button")
+                            )
+                        }
+                    }
+                }
+
                 if (filteredPrivate.isEmpty()) {
                     Box(
                         modifier = Modifier
@@ -932,7 +1005,7 @@ fun PrivateVaultScreen(
                         items(filteredPrivate, key = { "vault_${it.id}" }) { item ->
                             PrivateVaultMediaCard(
                                 download = item,
-                                onPlay = { onPlayVideo(item) },
+                                onPlay = { onPlayVideo(item, filteredPrivate) },
                                 onUnhide = { onUnhideVideo(item) },
                                 onDelete = { onDeleteVideo(item) }
                             )
@@ -952,6 +1025,9 @@ private fun PrivateVaultMediaCard(
     onDelete: () -> Unit
 ) {
     val velo = LocalVeloColors.current
+    val context = LocalContext.current
+    val isVideo = download.mediaType.equals("Video", ignoreCase = true) ||
+        download.mimeType.startsWith("video/", ignoreCase = true)
     val isShort = download.isShort || VideoStreamExtractor.isShortUrl(download.sourceUrl)
     val sizeBytes = remember(download.filePath, download.totalSize, download.downloadedSize) {
         val f = if (download.filePath.isNotBlank()) File(download.filePath) else null
@@ -959,6 +1035,14 @@ private fun PrivateVaultMediaCard(
             f != null && f.exists() && f.length() > 0L -> f.length()
             download.downloadedSize > 0L -> download.downloadedSize
             else -> download.totalSize
+        }
+    }
+    var localFrame by remember(download.id, download.filePath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(download.id, download.filePath, isVideo) {
+        if (isVideo && download.filePath.isNotBlank() && localFrame == null) {
+            localFrame = withContext(Dispatchers.IO) {
+                MediaMuxerHelper.extractVideoFrameBitmap(context, "", download.filePath)
+            }
         }
     }
 
@@ -981,24 +1065,36 @@ private fun PrivateVaultMediaCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 78.dp, height = 58.dp)
+                    .size(width = 82.dp, height = 60.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(velo.elevated),
                 contentAlignment = Alignment.Center
             ) {
-                if (download.thumbnailUrl.isNotEmpty()) {
-                    AsyncImage(
-                        model = download.thumbnailUrl,
-                        contentDescription = "Hidden video thumbnail",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isShort) Icons.Default.Bolt else Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = velo.accentPrimary
-                    )
+                val frame = localFrame
+                when {
+                    frame != null -> {
+                        Image(
+                            bitmap = frame.asImageBitmap(),
+                            contentDescription = "Hidden video thumbnail",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    download.thumbnailUrl.isNotEmpty() -> {
+                        AsyncImage(
+                            model = download.thumbnailUrl,
+                            contentDescription = "Hidden video thumbnail",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = if (isShort) Icons.Default.Bolt else Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = velo.accentPrimary
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -1035,17 +1131,31 @@ private fun PrivateVaultMediaCard(
                         shape = RoundedCornerShape(6.dp)
                     ) {
                         Text(
-                            text = if (isShort) "PRIVATE SHORT" else "LOCKED",
+                            text = if (isShort) "SHORT" else "LOCKED",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.ExtraBold,
                             color = velo.accentPrimary,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
+                    Icon(
+                        imageVector = Icons.Default.VolumeOff,
+                        contentDescription = "Sound off by default",
+                        tint = Color(0xFFFFB74D),
+                        modifier = Modifier.size(13.dp)
+                    )
                     Text(
-                        text = MediaMuxerHelper.formatByteSize(sizeBytes),
+                        text = buildString {
+                            append(MediaMuxerHelper.formatByteSize(sizeBytes))
+                            if (download.duration.isNotBlank() && download.duration != "--:--") {
+                                append(" • ")
+                                append(download.duration)
+                            }
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = velo.textSecondary
+                        color = velo.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

@@ -27,4 +27,19 @@
     <string name="me_share_subject">%1$s — Video &amp; Audio Downloader</string>
     <string name="me_share_body">Check out %1$s for fast video, HLS, and audio downloads:\n%2$s</string>
     <string name="me_share_chooser_title">Share %1$s</string>
+    <string name="vault_hidden_success">Hidden in Private Vault &amp; removed from Gallery</string>
+    <string name="vault_hide_cancelled">Cancelled — allow delete prompt to remove video from Gallery</string>
+    <string name="vault_hide_delete_incomplete">Could not remove Gallery copy. Please try again.</string>
+    <string name="vault_leftover_banner_title">Gallery copy detected (%1$d)</string>
+    <string name="vault_leftover_banner_desc">Tap Remove so hidden videos exist only inside Velo Private Vault.</string>
+    <string name="vault_leftover_remove_btn">Remove</string>
+    <string name="vault_leftover_cleaned">Leftover Gallery copy removed completely</string>
+    <string name="vault_sound_muted_badge">Sound Off</string>
+    <string name="vault_sound_on_badge">Sound On</string>
+    <string name="vault_sound_warning_title">Turn On Sound?</string>
+    <string name="vault_sound_warning_body">Warning: Aap private album ka sound ON kar rahe hain. Audio device speaker ya earphones par play hoga.\n\nSound on karne ke liye Continue dabayein.</string>
+    <string name="vault_sound_warning_cancel">Cancel</string>
+    <string name="vault_sound_warning_continue">Continue</string>
+    <string name="vault_player_locked_hint">Screen locked • Tap lock to unlock</string>
+    <string name="vault_player_default_mute_note">Private mode • Sound is OFF by default</string>
 </resources>

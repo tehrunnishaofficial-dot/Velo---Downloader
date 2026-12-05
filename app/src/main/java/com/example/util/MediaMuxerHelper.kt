@@ -766,10 +766,20 @@ object MediaMuxerHelper {
         filePath: String
     ): String? {
         val retriever = android.media.MediaMetadataRetriever()
+        var fis: FileInputStream? = null
         return try {
             val bound = when {
                 filePath.isNotBlank() && File(filePath).exists() && File(filePath).canRead() -> {
-                    retriever.setDataSource(filePath)
+                    val f = File(filePath)
+                    if (PrivateVaultStorage.isVaultPath(filePath)) {
+                        fis = FileInputStream(f)
+                        retriever.setDataSource(fis.fd)
+                    } else {
+                        runCatching { retriever.setDataSource(filePath) }.onFailure {
+                            fis = FileInputStream(f)
+                            retriever.setDataSource(fis!!.fd)
+                        }
+                    }
                     true
                 }
                 galleryUri.startsWith("content://") -> {
@@ -793,6 +803,7 @@ object MediaMuxerHelper {
             null
         } finally {
             runCatching { retriever.release() }
+            runCatching { fis?.close() }
         }
     }
 
@@ -802,10 +813,20 @@ object MediaMuxerHelper {
         filePath: String
     ): android.graphics.Bitmap? {
         val retriever = android.media.MediaMetadataRetriever()
+        var fis: FileInputStream? = null
         return try {
             when {
                 filePath.isNotBlank() && File(filePath).exists() && File(filePath).canRead() -> {
-                    retriever.setDataSource(filePath)
+                    val f = File(filePath)
+                    if (PrivateVaultStorage.isVaultPath(filePath)) {
+                        fis = FileInputStream(f)
+                        retriever.setDataSource(fis.fd)
+                    } else {
+                        runCatching { retriever.setDataSource(filePath) }.onFailure {
+                            fis = FileInputStream(f)
+                            retriever.setDataSource(fis!!.fd)
+                        }
+                    }
                 }
                 galleryUri.startsWith("content://") -> {
                     retriever.setDataSource(context, Uri.parse(galleryUri))
@@ -818,6 +839,7 @@ object MediaMuxerHelper {
             null
         } finally {
             runCatching { retriever.release() }
+            runCatching { fis?.close() }
         }
     }
 }

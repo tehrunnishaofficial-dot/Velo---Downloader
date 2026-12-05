@@ -1,7 +1,10 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -48,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.DownloadEntity
 import com.example.network.VideoStreamExtractor
 import com.example.ui.components.BrandPlayOrbitLogo
@@ -61,6 +65,7 @@ import com.example.ui.components.FileSortMode
 import com.example.ui.components.FileStatusFilter
 import com.example.ui.components.LongPressVideoOptionsDialog
 import com.example.ui.components.ObsidianNeonWavesBackground
+import com.example.ui.components.PrivateMxVideoPlayerDialog
 import com.example.ui.components.PrivateVaultScreen
 import com.example.ui.components.PullDownVaultHintBanner
 import com.example.ui.components.RenameFileDialog
@@ -73,12 +78,21 @@ import com.example.ui.theme.LocalVeloColors
 import com.example.ui.theme.NeonMagentaBright
 import com.example.ui.theme.NeonPurpleDeep
 import com.example.ui.theme.NeonVioletBright
+import com.example.util.LeftoverGalleryScanResult
 import com.example.util.MediaMuxerHelper
 import com.example.util.PermissionHelper
+import com.example.util.VaultHideResult
 import com.example.viewmodel.DownloadViewModel
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.ceil
+
+private data class PendingHideDeleteConsent(
+    val download: DownloadEntity,
+    val stagedVaultPath: String,
+    val pendingUris: List<Uri>,
+    val pendingDiskPaths: List<String>
+)
 
 @Composable
 fun DownloadManagerScreen(
@@ -112,6 +126,11 @@ fun DownloadManagerScreen(
     var activeAudioPlayback by remember { mutableStateOf<DownloadEntity?>(null) }
     var activeVideoPlayback by remember { mutableStateOf<DownloadEntity?>(null) }
 
+    // Private Vault MX Player playback state (strictly isolated, sound ALWAYS starts OFF!)
+    var vaultSessionId by remember { mutableIntStateOf(0) }
+    var activePrivatePlaylist by remember { mutableStateOf<List<DownloadEntity>>(emptyList()) }
+    var activePrivateStartIndex by remember { mutableIntStateOf(0) }
+
     // Preserved Private Vault states (3-second pull-down + long-press hide)
     var isPullHolding by remember { mutableStateOf(false) }
     var pullHoldProgress by remember { mutableFloatStateOf(0f) }
@@ -123,7 +142,85 @@ fun DownloadManagerScreen(
     var pendingHideItem by remember { mutableStateOf<DownloadEntity?>(null) }
     var showHidePasswordPrompt by remember { mutableStateOf(false) }
 
+    // Android 10+/11+ MediaStore system delete consent states
+    var pendingHideConsent by remember { mutableStateOf<PendingHideDeleteConsent?>(null) }
+    var pendingLeftoverScan by remember { mutableStateOf<LeftoverGalleryScanResult?>(null) }
+
     val listState = rememberLazyListState()
+
+    val hideDeleteConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val pending = pendingHideConsent
+        pendingHideConsent = null
+        if (pending == null) return@rememberLauncherForActivityResult
+
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            viewModel.finalizeHideAfterDeleteConsent(
+                download = pending.download,
+                stagedVaultPath = pending.stagedVaultPath,
+                pendingUris = pending.pendingUris,
+                pendingDiskPaths = pending.pendingDiskPaths
+            ) { ok ->
+                Toast.makeText(
+                    context,
+                    context.getString(
+                        if (ok) R.string.vault_hidden_success else R.string.vault_hide_delete_incomplete
+                    ),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            viewModel.abortPendingVaultHide(pending.stagedVaultPath)
+            Toast.makeText(
+                context,
+                context.getString(R.string.vault_hide_cancelled),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val leftoverCleanupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val scan = pendingLeftoverScan ?: return@rememberLauncherForActivityResult
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            pendingLeftoverScan = null
+            viewModel.finalizeLeftoverGalleryCleanup(
+                uris = scan.consentRequiredUris,
+                diskPaths = scan.consentDiskPaths
+            ) {
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.vault_leftover_cleaned),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    // Automatically purge any leftover public Gallery copies & migrate legacy vault files whenever vault opens
+    LaunchedEffect(isPrivateVaultOpen, privateDownloads.size) {
+        if (isPrivateVaultOpen && privateDownloads.isNotEmpty()) {
+            viewModel.scanAndPurgeLeftoverGalleryCopies(privateDownloads) { scan ->
+                if (scan.autoDeletedCount > 0) {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.vault_leftover_cleaned),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                pendingLeftoverScan = if (scan.consentRequiredUris.isNotEmpty() && scan.intentSender != null) {
+                    scan
+                } else {
+                    null
+                }
+            }
+        } else if (!isPrivateVaultOpen) {
+            pendingLeftoverScan = null
+            activePrivatePlaylist = emptyList()
+        }
+    }
 
     var permissionSummary by remember { mutableStateOf(PermissionHelper.getPermissionStatus(context)) }
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -133,6 +230,13 @@ fun DownloadManagerScreen(
         if (permissionSummary.allGranted) {
             Toast.makeText(context, "Storage & notification permissions granted", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun openPrivateVaultSession() {
+        vaultSessionId++
+        activeAudioPlayback = null
+        activeVideoPlayback = null
+        isPrivateVaultOpen = true
     }
 
     fun triggerVaultEntry() {
@@ -158,12 +262,40 @@ fun DownloadManagerScreen(
     fun executeHideToVault(item: DownloadEntity) {
         if (activeAudioPlayback?.id == item.id) activeAudioPlayback = null
         if (activeVideoPlayback?.id == item.id) activeVideoPlayback = null
-        viewModel.hideToPrivateVault(item) { ok ->
-            Toast.makeText(
-                context,
-                if (ok) "Moved to Private Vault" else "Could not move file to Private Vault",
-                Toast.LENGTH_SHORT
-            ).show()
+        viewModel.hideToPrivateVault(item) { result ->
+            when (result) {
+                is VaultHideResult.Hidden -> {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.vault_hidden_success),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                is VaultHideResult.NeedsDeleteConsent -> {
+                    pendingHideConsent = PendingHideDeleteConsent(
+                        download = item,
+                        stagedVaultPath = result.stagedVaultPath,
+                        pendingUris = result.pendingUris,
+                        pendingDiskPaths = result.pendingDiskPaths
+                    )
+                    runCatching {
+                        hideDeleteConsentLauncher.launch(
+                            IntentSenderRequest.Builder(result.intentSender).build()
+                        )
+                    }.onFailure {
+                        pendingHideConsent = null
+                        viewModel.abortPendingVaultHide(result.stagedVaultPath)
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.vault_hide_delete_incomplete),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                is VaultHideResult.Failed -> {
+                    Toast.makeText(context, result.reason, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -895,7 +1027,7 @@ fun DownloadManagerScreen(
                     if (pending != null) {
                         executeHideToVault(pending)
                     } else if (!isChangingVaultPasswords) {
-                        isPrivateVaultOpen = true
+                        openPrivateVaultSession()
                     } else {
                         Toast.makeText(context, "Vault passwords updated", Toast.LENGTH_SHORT).show()
                     }
@@ -920,7 +1052,7 @@ fun DownloadManagerScreen(
                 },
                 onSuccess = {
                     showVaultUnlockDialog = false
-                    isPrivateVaultOpen = true
+                    openPrivateVaultSession()
                 },
                 onDismiss = { showVaultUnlockDialog = false }
             )
@@ -951,9 +1083,29 @@ fun DownloadManagerScreen(
         if (isPrivateVaultOpen) {
             PrivateVaultScreen(
                 privateDownloads = privateDownloads,
-                onPlayVideo = { hiddenItem -> playMedia(hiddenItem) },
+                leftoverGalleryCount = pendingLeftoverScan?.consentRequiredUris?.size ?: 0,
+                onRemoveLeftoverGalleryCopies = {
+                    val sender = pendingLeftoverScan?.intentSender
+                    if (sender != null) {
+                        runCatching {
+                            leftoverCleanupLauncher.launch(
+                                IntentSenderRequest.Builder(sender).build()
+                            )
+                        }
+                    }
+                },
+                onPlayVideo = { hiddenItem, visibleList ->
+                    val list = visibleList.ifEmpty { listOf(hiddenItem) }
+                    val idx = list.indexOfFirst { it.id == hiddenItem.id }.coerceAtLeast(0)
+                    // Bump session ID on every play tap so sound is ALWAYS reset to OFF!
+                    vaultSessionId++
+                    activePrivatePlaylist = list
+                    activePrivateStartIndex = idx
+                },
                 onUnhideVideo = { hiddenItem ->
-                    if (activeVideoPlayback?.id == hiddenItem.id) activeVideoPlayback = null
+                    if (activePrivatePlaylist.any { it.id == hiddenItem.id }) {
+                        activePrivatePlaylist = emptyList()
+                    }
                     viewModel.unhideFromPrivateVault(hiddenItem) { ok ->
                         Toast.makeText(
                             context,
@@ -963,14 +1115,28 @@ fun DownloadManagerScreen(
                     }
                 },
                 onDeleteVideo = { hiddenItem ->
-                    if (activeVideoPlayback?.id == hiddenItem.id) activeVideoPlayback = null
+                    if (activePrivatePlaylist.any { it.id == hiddenItem.id }) {
+                        activePrivatePlaylist = emptyList()
+                    }
                     viewModel.deleteDownload(hiddenItem)
                 },
                 onChangePasswords = {
                     isChangingVaultPasswords = true
                     showVaultSetupDialog = true
                 },
-                onLockAndExit = { isPrivateVaultOpen = false }
+                onLockAndExit = {
+                    activePrivatePlaylist = emptyList()
+                    isPrivateVaultOpen = false
+                }
+            )
+        }
+
+        if (isPrivateVaultOpen && activePrivatePlaylist.isNotEmpty()) {
+            PrivateMxVideoPlayerDialog(
+                playlist = activePrivatePlaylist,
+                initialIndex = activePrivateStartIndex,
+                vaultSessionId = vaultSessionId,
+                onDismiss = { activePrivatePlaylist = emptyList() }
             )
         }
 

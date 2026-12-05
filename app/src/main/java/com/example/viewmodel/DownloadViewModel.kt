@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -10,6 +11,8 @@ import com.example.network.ExtractionResult
 import com.example.network.MediaFormatOption
 import com.example.network.ParsedVideoMetadata
 import com.example.network.VideoStreamExtractor
+import com.example.util.LeftoverGalleryScanResult
+import com.example.util.VaultHideResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -164,12 +167,63 @@ class DownloadViewModel(private val repository: DownloadRepository) : ViewModel(
         return ok
     }
 
-    fun hideToPrivateVault(download: DownloadEntity, onResult: (Boolean) -> Unit = {}) {
+    fun hideToPrivateVault(download: DownloadEntity, onResult: (VaultHideResult) -> Unit = {}) {
         viewModelScope.launch {
-            val ok = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 repository.hideToPrivateVault(download)
             }
+            onResult(result)
+        }
+    }
+
+    fun finalizeHideAfterDeleteConsent(
+        download: DownloadEntity,
+        stagedVaultPath: String,
+        pendingUris: List<Uri>,
+        pendingDiskPaths: List<String>,
+        onResult: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                repository.finalizeHideAfterDeleteConsent(
+                    download = download,
+                    stagedVaultPath = stagedVaultPath,
+                    pendingUris = pendingUris,
+                    pendingDiskPaths = pendingDiskPaths
+                )
+            }
             onResult(ok)
+        }
+    }
+
+    fun abortPendingVaultHide(stagedVaultPath: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.abortPendingVaultHide(stagedVaultPath)
+        }
+    }
+
+    fun scanAndPurgeLeftoverGalleryCopies(
+        privateItems: List<DownloadEntity>,
+        onResult: (LeftoverGalleryScanResult) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                repository.scanAndPurgeLeftoverGalleryCopies(privateItems)
+            }
+            onResult(result)
+        }
+    }
+
+    fun finalizeLeftoverGalleryCleanup(
+        uris: List<Uri>,
+        diskPaths: List<String>,
+        onComplete: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.finalizeLeftoverGalleryCleanup(uris, diskPaths)
+            }
+            onComplete()
         }
     }
 

@@ -2,9 +2,13 @@ package com.example.data
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import com.example.service.DownloadService
+import com.example.util.LeftoverGalleryScanResult
 import com.example.util.MediaMuxerHelper
+import com.example.util.PrivateVaultStorage
+import com.example.util.VaultHideResult
 import kotlinx.coroutines.flow.Flow
 import java.security.MessageDigest
 
@@ -87,34 +91,85 @@ class DownloadRepository(private val context: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    suspend fun hideToPrivateVault(download: DownloadEntity): Boolean {
-        val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
-        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
-            .ifBlank { if (isVideo) "mp4" else "m4a" }
-        val privatePath = MediaMuxerHelper.moveToPrivateVault(
-            context = context,
-            downloadId = download.id,
-            galleryUri = download.galleryUri,
-            filePath = download.filePath,
-            ext = ext
-        )
-        return if (privatePath != null) {
+    suspend fun hideToPrivateVault(download: DownloadEntity): VaultHideResult {
+        val result = PrivateVaultStorage.hideToPrivateVault(context = context, download = download)
+        if (result is VaultHideResult.Hidden) {
             downloadDao.updatePrivacy(
                 id = download.id,
                 isPrivate = true,
                 galleryUri = "",
-                filePath = privatePath
+                filePath = result.privateFilePath
+            )
+        }
+        return result
+    }
+
+    suspend fun finalizeHideAfterDeleteConsent(
+        download: DownloadEntity,
+        stagedVaultPath: String,
+        pendingUris: List<Uri>,
+        pendingDiskPaths: List<String>
+    ): Boolean {
+        val fullyRemoved = PrivateVaultStorage.finalizeAfterDeleteConsent(
+            context = context,
+            downloadId = download.id,
+            stagedVaultPath = stagedVaultPath,
+            pendingUris = pendingUris,
+            pendingDiskPaths = pendingDiskPaths
+        )
+        return if (fullyRemoved) {
+            downloadDao.updatePrivacy(
+                id = download.id,
+                isPrivate = true,
+                galleryUri = "",
+                filePath = stagedVaultPath
             )
             true
         } else {
+            PrivateVaultStorage.abortStagedHide(stagedVaultPath)
             false
         }
     }
 
+    fun abortPendingVaultHide(stagedVaultPath: String) {
+        PrivateVaultStorage.abortStagedHide(stagedVaultPath)
+    }
+
+    suspend fun scanAndPurgeLeftoverGalleryCopies(
+        privateDownloads: List<DownloadEntity>
+    ): LeftoverGalleryScanResult {
+        val migrated = PrivateVaultStorage.migrateLegacyVaultFiles(context, privateDownloads)
+        for ((id, newPath) in migrated) {
+            downloadDao.updatePrivacy(
+                id = id,
+                isPrivate = true,
+                galleryUri = "",
+                filePath = newPath
+            )
+        }
+        val refreshed = if (migrated.isNotEmpty()) {
+            val pathMap = migrated.toMap()
+            privateDownloads.map { item ->
+                val updatedPath = pathMap[item.id]
+                if (updatedPath != null) item.copy(filePath = updatedPath, galleryUri = "") else item
+            }
+        } else {
+            privateDownloads
+        }
+        return PrivateVaultStorage.scanAndPurgeLeftoverPublicCopies(context, refreshed)
+    }
+
+    fun finalizeLeftoverGalleryCleanup(uris: List<Uri>, diskPaths: List<String>) {
+        PrivateVaultStorage.finalizeLeftoverCleanup(context, uris, diskPaths)
+    }
+
     suspend fun unhideFromPrivateVault(download: DownloadEntity): Boolean {
         val isVideo = download.mediaType == "Video" || download.mimeType.startsWith("video/")
-        val ext = download.filePath.substringAfterLast(".", if (isVideo) "mp4" else "m4a")
-            .ifBlank { if (isVideo) "mp4" else "m4a" }
+        val ext = PrivateVaultStorage.resolveOriginalExtension(
+            privateFilePath = download.filePath,
+            mimeType = download.mimeType,
+            isVideo = isVideo
+        )
         val restored = MediaMuxerHelper.restoreFromPrivateVault(
             context = context,
             privateFilePath = download.filePath,
@@ -283,10 +338,16 @@ class DownloadRepository(private val context: Context) {
         try {
             if (download.filePath.isNotBlank()) {
                 val file = java.io.File(download.filePath)
-                if (file.exists()) file.delete()
+                if (file.exists()) {
+                    file.delete()
+                    if (!PrivateVaultStorage.isVaultPath(download.filePath)) {
+                        PrivateVaultStorage.refreshMediaStoreAfterDelete(context, listOf(download.filePath))
+                    }
+                }
             }
         } catch (_: Exception) {
         }
+        PrivateVaultStorage.cancelDownloadNotification(context, download.id)
         try {
             val activeDir = java.io.File(context.filesDir, "active_downloads")
             listOf(
