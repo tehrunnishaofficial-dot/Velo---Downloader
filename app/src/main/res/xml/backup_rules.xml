@@ -1,3 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
+    <exclude domain="file" path="private_vault" />
+    <exclude domain="file" path="active_downloads" />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="velo_prefs.xml" />
 </full-backup-content>
